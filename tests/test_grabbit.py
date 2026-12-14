@@ -1,0 +1,1183 @@
+"""Comprehensive verification suite for Grabbit (message design system, backend parity, PostgreSQL SQL)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from aiogram.filters import CommandObject
+from aiogram.types import Message
+
+from app.bot import auth, callbacks, handlers, keyboards, messages
+from app.bot.context import AppContext
+from app.bot.notifier import TelegramNotifier
+from app.config import Settings
+from app.core.contracts import (
+    Access,
+    CaptionExpansion,
+    DeliveryMode,
+    ExtractionRequest,
+    ItemDescriptor,
+    ItemKind,
+    JobRecord,
+    JobState,
+    MediaAsset,
+    Platform,
+    PostDetails,
+    PostManifest,
+    PostType,
+    PostView,
+)
+from app.core.errors import BotError, ConfigError, ErrorCode
+from app.core.job_queue import MAX_BATCH_LINKS, BatchPosition, CancelKind, JobHandle, JobQueue, SubmitStatus
+from app.core.rate_limit import RateLimiter
+from app.core.url_validator import validate_url
+from app.core.worker import JobRunner
+from app.extractors.fast_api import parse_instagram_html, parse_tiktok_rehydration
+from app.logging_setup import redact
+from app.main import build_bot
+from app.media.delivery_plan import Caps, SendAs, plan_attribution, plan_delivery, utf16_length
+from app.services.cleanup import WorkspaceManager
+from app.services.telegram_sender import TelegramDeliverer
+from app.storage.db import (
+    MIGRATIONS_DIR,
+    BotStats,
+    CachedMediaItem,
+    CachedPost,
+    Database,
+    ReserveOutcome,
+)
+from tests.fakes import FakeAsyncpgConn, FakeAsyncpgPool, FakeBot, FakeVideoExtractor, MemoryDatabase
+
+
+# ------------------------------------------------------------------ 1. Config, Bot Properties & Redaction
+def test_config_production_validation_reel_owners_and_legacy_env_compat(tmp_path: Path) -> None:
+    cookies = tmp_path / "reel.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    s = Settings(
+        _env_file=None,
+        app_env="production",
+        bot_token="123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567",
+        database_url="postgresql://grabbit:super_secret_pw@127.0.0.1:5432/grabbit",
+        admin_user_ids="111,222",
+        allowed_user_ids="333",
+        instagram_reel_cookies_file=cookies,
+        max_concurrent_jobs=32,
+        max_queue_size=2000,
+        media_cache_ttl_seconds=2_592_000,
+        # Legacy Grabbit env keys must be silently ignored via extra="ignore".
+        welcome_logo_enabled=True,  # type: ignore[call-arg]
+        show_source_link=False,  # type: ignore[call-arg]
+        x_screenshot_enabled=False,  # type: ignore[call-arg]
+        max_batch_links=5,  # type: ignore[call-arg]
+    )
+    s.validate_for_startup()
+    assert s.public_access is True
+    assert s.effective_admin_ids() == [111, 222]
+    assert s.instagram_reel_owner_ids == frozenset({111, 222, 333})
+
+    bot = build_bot(s)
+    assert bot.default.parse_mode is None
+    assert bot.default.link_preview_is_disabled is True
+
+    bad_dsn = Settings(
+        _env_file=None,
+        app_env="production",
+        bot_token="123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567",
+        database_url="postgresql://grabbit:replace_me@127.0.0.1:5432/grabbit",
+    )
+    with pytest.raises(ConfigError, match="placeholder password"):
+        bad_dsn.validate_for_startup()
+
+    bad_pool = Settings(
+        _env_file=None,
+        bot_token="123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567",
+        database_url="postgresql://grabbit:ok@127.0.0.1:5432/grabbit",
+        db_pool_min_size=10,
+        db_pool_max_size=5,
+    )
+    with pytest.raises(ConfigError, match="DB_POOL_MIN_SIZE"):
+        bad_pool.validate_for_startup()
+
+
+def test_logging_redacts_postgres_dsn() -> None:
+    leaked = "connect failed: postgresql://grabbit:MySecretPass123@10.0.0.5:5432/grabbit"
+    cleaned = redact(leaked)
+    assert "MySecretPass123" not in cleaned
+    assert "<url>" in cleaned
+
+
+# ------------------------------------------------------------------ 2. Message Design System & Keyboards
+def test_plain_text_message_design_system() -> None:
+    assert MAX_BATCH_LINKS == 20
+    assert messages.FETCHING == "Fetching media..."
+    assert messages.FETCHING_AUDIO == "Extracting audio..."
+    assert messages.FETCHING_CAPTION == "Fetching the X caption image..."
+    assert messages.LINK_QUEUED == "Link queued. I'll send the result when it's ready."
+    assert messages.SENDING == "Sending..."
+    assert messages.CAPTION_BUTTON == "Download Caption"
+    assert f"up to {MAX_BATCH_LINKS} links" in messages.START_TEXT
+    assert "/audio <video link>" in messages.HELP_TEXT
+    assert "Download Caption" in messages.HELP_TEXT
+
+    # No HTML tags anywhere in plain-text messages or admin helpers.
+    stats_out = messages.stats_text(
+        BotStats(
+            total_users=10,
+            dau_24h=5,
+            mau_30d=9,
+            jobs_24h=20,
+            completed_24h=19,
+            failed_24h=1,
+            cached_posts=7,
+            banned_users=1,
+        ),
+        running=2,
+        waiting=3,
+        free_bytes=5_000_000_000,
+    )
+    for text in (
+        messages.START_TEXT,
+        messages.HELP_TEXT,
+        messages.SETTINGS_TEXT,
+        *messages.SETTINGS_SECTION_TEXT.values(),
+        stats_out,
+        messages.ban_text(42, True),
+        messages.rate_limited_text(30),
+        messages.original_link_line("https://x.com/u/status/1"),
+    ):
+        assert "<b>" not in text and "<code>" not in text and "<i>" not in text
+
+    # Error reason coverage from TiktokVideoGenerationBot.
+    assert "HTTP 401" in messages.error_text(BotError(ErrorCode.ACCESS_RESTRICTED, reason="http_unauthorized"))
+    assert "single video" in messages.error_text(BotError(ErrorCode.UNSUPPORTED_POST, reason="audio_requires_video"))
+    assert "audio track" in messages.error_text(BotError(ErrorCode.UNSUPPORTED_POST, reason="no_audio_stream"))
+    assert "MP3" in messages.error_text(BotError(ErrorCode.MEDIA_INVALID, reason="audio_conversion_failed"))
+    assert "upload limit" in messages.error_text(BotError(ErrorCode.FILE_TOO_LARGE, reason="audio_too_large"))
+    assert "caption image" in messages.error_text(
+        BotError(ErrorCode.NOT_FOUND_OR_EXPIRED, reason="caption_unavailable")
+    )
+    assert "sign-in" in messages.error_text(BotError(ErrorCode.AUTH_REQUIRED, reason="reel_login"))
+
+
+def test_delivery_plan_details_quotes_links_and_mixed_albums(tmp_path: Path) -> None:
+    # Hashtag-only TikTok description collapses away cleanly while stats stay intact.
+    tags_only = plan_attribution(
+        "https://www.tiktok.com/@u/video/1234567890",
+        [1],
+        platform=Platform.TIKTOK,
+        mode=DeliveryMode.MEDIA,
+        has_photo=False,
+        original_button_enabled=False,
+        post_details=PostDetails(likes=10, description="#fyp #viral"),
+        post_view=PostView.DETAIL,
+    )
+    assert tags_only.quote is None
+    assert tags_only.captions[0] is not None and "#fyp" not in tags_only.captions[0]
+
+    # Detailed TikTok video with emoji caption -> stats line, expandable quote UTF-16 span, clean URL at bottom.
+    details = PostDetails(comments=12, shares=34, likes=1_500, views=2_300_000, description="🔥 Fire clip #fyp")
+    attr = plan_attribution(
+        "https://www.tiktok.com/@u/video/1234567890",
+        [1],
+        platform=Platform.TIKTOK,
+        mode=DeliveryMode.MEDIA,
+        has_photo=False,
+        original_button_enabled=False,
+        post_details=details,
+        post_view=PostView.DETAIL,
+    )
+    caption = attr.captions[0]
+    assert caption is not None
+    assert "💬 12  🔁 34  ❤️ 1.5k  👁️ 2.3M" in caption
+    assert "🔥 Fire clip" in caption
+    assert "#fyp" not in caption
+    assert caption.endswith("\nhttps://www.tiktok.com/@u/video/1234567890")
+    assert attr.quote is not None
+    assert attr.caption_link is None
+    assert attr.overflow_quote is None
+
+    # Tight Detailed TikTok caption where full URL doesn't fit -> switches to "TikTok" text_link entity.
+    tight_desc = "x" * 990
+    tight = plan_attribution(
+        "https://www.tiktok.com/@user/video/1234567890123456789",
+        [1],
+        platform=Platform.TIKTOK,
+        mode=DeliveryMode.MEDIA,
+        has_photo=False,
+        original_button_enabled=False,
+        post_details=PostDetails(likes=10, description=tight_desc),
+        post_view=PostView.DETAIL,
+    )
+    assert tight.caption_link is not None
+    assert tight.caption_link.label == "TikTok"
+    assert tight.caption_link.offset is not None
+    assert tight.captions[0] is not None
+    assert tight.caption_link.offset == utf16_length(tight.captions[0][: tight.captions[0].rfind("TikTok")])
+
+    # Maxed-out Detailed TikTok caption where even "\nTikTok" doesn't fit -> falls back to Open TikTok button (offset=None).
+    maxed = plan_attribution(
+        "https://www.tiktok.com/@user/video/1234567890123456789",
+        [1],
+        platform=Platform.TIKTOK,
+        mode=DeliveryMode.MEDIA,
+        has_photo=False,
+        original_button_enabled=False,
+        post_details=PostDetails(description="z" * 1022),
+        post_view=PostView.DETAIL,
+    )
+    assert maxed.caption_link is not None
+    assert maxed.caption_link.label == "TikTok"
+    assert maxed.caption_link.offset is None
+
+    # Simple view on single Instagram video -> clean source URL only (no stats/description).
+    simple = plan_attribution(
+        "https://www.instagram.com/reel/abc/?igsh=xyz",
+        [1],
+        platform=Platform.INSTAGRAM,
+        mode=DeliveryMode.MEDIA,
+        has_photo=False,
+        original_button_enabled=False,
+        post_details=details,
+        post_view=PostView.SIMPLE,
+    )
+    assert simple.captions == ("https://www.instagram.com/reel/abc/",)
+    assert simple.quote is None
+    assert simple.caption_link is None
+
+    # Overflow caption (> 1024 UTF-16 units) moves creator text into overflow_quote.
+    huge = PostDetails(likes=99, description="A" * 1200)
+    ov = plan_attribution(
+        "https://www.instagram.com/p/abc/",
+        [1],
+        platform=Platform.INSTAGRAM,
+        mode=DeliveryMode.MEDIA,
+        has_photo=True,
+        original_button_enabled=False,
+        post_details=huge,
+        post_view=PostView.DETAIL,
+    )
+    assert ov.overflow_quote == "A" * 1200
+    assert ov.quote is None
+    assert ov.captions[0] is not None and utf16_length(ov.captions[0]) <= 1024
+
+    # Mixed inline photo + video album stays in ONE step in Media mode.
+    p1 = tmp_path / "1.jpg"
+    v1 = tmp_path / "2.mp4"
+    p1.write_bytes(b"img")
+    v1.write_bytes(b"vid")
+    assets = [
+        MediaAsset(
+            position=0,
+            source_item_id="1",
+            kind=ItemKind.PHOTO,
+            mime_type="image/jpeg",
+            local_path=p1,
+            size_bytes=3,
+            sha256="0" * 64,
+            width=800,
+            height=600,
+        ),
+        MediaAsset(
+            position=1,
+            source_item_id="2",
+            kind=ItemKind.VIDEO,
+            mime_type="video/mp4",
+            local_path=v1,
+            size_bytes=3,
+            sha256="1" * 64,
+            container="mp4",
+            video_codec="h264",
+            audio_codec="aac",
+            pix_fmt="yuv420p",
+            width=720,
+            height=1280,
+            duration_seconds=5.0,
+        ),
+    ]
+    plan = plan_delivery(
+        assets,
+        mode=DeliveryMode.MEDIA,
+        caps=Caps(file_bytes=49_000_000, photo_bytes=9_500_000),
+        url="https://www.instagram.com/p/mix/",
+        platform=Platform.INSTAGRAM,
+        original_button_enabled=False,
+        expected_count=2,
+        post_view=PostView.SIMPLE,
+    )
+    assert len(plan.steps) == 1
+    assert [i.send_as for i in plan.steps[0].items] == [SendAs.PHOTO, SendAs.VIDEO]
+
+
+# ------------------------------------------------------------------ 3. Handlers, Hierarchical Settings, /audio, Admin
+class _DummyMessage:
+    def __init__(self, *, user_id: int = 42, message_id: int = 10, text: str = "") -> None:
+        self.chat = SimpleNamespace(id=user_id, type="private")
+        self.from_user = SimpleNamespace(id=user_id, is_bot=False, username="tester")
+        self.message_id = message_id
+        self.text = text
+        self.caption = None
+        self.entities = None
+        self.caption_entities = None
+        self.answers: list[tuple[str, Any]] = []
+        self.edits: list[tuple[str, Any]] = []
+
+    async def answer(self, text: str, reply_markup: Any = None, **kwargs: Any) -> Any:
+        self.answers.append((text, reply_markup))
+        return SimpleNamespace(message_id=self.message_id + 1)
+
+    async def reply(self, text: str, reply_markup: Any = None, **kwargs: Any) -> Any:
+        self.answers.append((text, reply_markup))
+        return SimpleNamespace(message_id=self.message_id + 2)
+
+    async def edit_text(self, text: str, reply_markup: Any = None, **kwargs: Any) -> Any:
+        self.edits.append((text, reply_markup))
+        return self
+
+
+class _DummyCallback:
+    def __init__(self, *, user_id: int, data: str, message: Any, cq_id: str = "cq1") -> None:
+        self.id = cq_id
+        self.data = data
+        self.from_user = SimpleNamespace(id=user_id, is_bot=False)
+        self.message = message
+        self.answered: list[tuple[str | None, bool]] = []
+
+    async def answer(self, text: str | None = None, show_alert: bool = False, **kwargs: Any) -> None:
+        self.answered.append((text, show_alert))
+
+
+async def test_handlers_settings_hierarchy_audio_queueing_and_admin() -> None:
+    db = MemoryDatabase()
+    settings = Settings(_env_file=None, admin_user_ids="100")
+    bot = FakeBot()
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    queue = JobQueue(db, max_queue_size=40, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, db=db, queue=queue, notifier=notifier)  # type: ignore[arg-type]
+
+    # /start & /help send exact plain text.
+    m = _DummyMessage(user_id=500)
+    await handlers.cmd_start(m)  # type: ignore[arg-type]
+    assert m.answers[-1][0] == messages.START_TEXT
+    await handlers.cmd_help(m)  # type: ignore[arg-type]
+    assert m.answers[-1][0] == messages.HELP_TEXT
+
+    # Hierarchical /settings -> section:view -> view:simple -> section:photo -> photo:source -> menu.
+    await handlers.cmd_settings(m, ctx, owner_id=500)  # type: ignore[arg-type]
+    assert m.answers[-1][0] == messages.SETTINGS_TEXT
+    root_kb = m.answers[-1][1]
+    assert len(root_kb.inline_keyboard) == 3
+
+    cq_sec = _DummyCallback(user_id=500, data="set:section:view", message=m)
+    await callbacks.on_settings(cq_sec, ctx, owner_id=500)  # type: ignore[arg-type]
+    assert m.edits[-1][0] == messages.SETTINGS_SECTION_TEXT["view"]
+
+    cq_simple = _DummyCallback(user_id=500, data="set:view:simple", message=m)
+    await callbacks.on_settings(cq_simple, ctx, owner_id=500)  # type: ignore[arg-type]
+    assert await db.get_post_view(500) is PostView.SIMPLE
+    assert cq_simple.answered[-1][0] == messages.SETTINGS_SAVED
+    assert m.edits[-1][0] == messages.SETTINGS_TEXT  # returns to main menu showing updated choice
+
+    cq_photo = _DummyCallback(user_id=500, data="set:photo:source", message=m)
+    await callbacks.on_settings(cq_photo, ctx, owner_id=500)  # type: ignore[arg-type]
+    assert await db.inline_photos_enabled(500) is False
+
+    # /audio usage error vs valid video link submission.
+    bad_audio = _DummyMessage(user_id=500, message_id=20, text="/audio")
+    await handlers.cmd_audio(bad_audio, ctx, owner_id=500)  # type: ignore[arg-type]
+    assert bad_audio.answers[-1][0] == messages.AUDIO_USAGE
+
+    good_audio = _DummyMessage(user_id=500, message_id=21, text="/audio https://www.tiktok.com/@u/video/7123456789")
+    await handlers.cmd_audio(good_audio, ctx, owner_id=500)  # type: ignore[arg-type]
+    assert queue.waiting_count == 1
+    assert bot.sent_messages[-1]["text"] == messages.FETCHING_AUDIO
+    first_job = next(iter(db.jobs.values()))
+    assert first_job.audio_only is True
+    assert first_job.delivery_mode is DeliveryMode.ORIGINAL
+    assert first_job.inline_photos is False
+
+    # Sending a second link while the first is still queued queues cleanly with LINK_QUEUED!
+    second = _DummyMessage(user_id=500, message_id=22, text="https://www.instagram.com/reel/C1234567890/")
+    await handlers.on_text(second, ctx, owner_id=500)  # type: ignore[arg-type]
+    assert queue.waiting_count == 2
+    assert bot.sent_messages[-1]["text"] == messages.LINK_QUEUED
+
+    # Batch > 20 links rejected with BATCH_TOO_LARGE.
+    too_many = _DummyMessage(
+        user_id=500,
+        message_id=23,
+        text="\n".join(f"https://x.com/u/status/{1000 + i}" for i in range(MAX_BATCH_LINKS + 1)),
+    )
+    await handlers.on_text(too_many, ctx, owner_id=500)  # type: ignore[arg-type]
+    assert too_many.answers[-1][0] == messages.BATCH_TOO_LARGE
+
+    # Admin /ban, /stats, and AuthMiddleware ban enforcement.
+    non_admin = _DummyMessage(user_id=500)
+    await handlers.cmd_stats(non_admin, ctx, is_admin=False)  # type: ignore[arg-type]
+    assert non_admin.answers == []
+
+    admin_msg = _DummyMessage(user_id=100)
+    await handlers.cmd_ban(admin_msg, CommandObject(prefix="/", command="ban", args="500"), ctx, is_admin=True)  # type: ignore[arg-type]
+    assert await db.is_user_banned(500) is True
+    await handlers.cmd_ban(admin_msg, CommandObject(prefix="/", command="ban", args="bad"), ctx, is_admin=True)  # type: ignore[arg-type]
+    assert admin_msg.answers[-1][0] == "Usage: /ban <user_id>"
+    await handlers.cmd_stats(admin_msg, ctx, is_admin=True)  # type: ignore[arg-type]
+    assert admin_msg.answers[-1][0].startswith("Bot stats\n")
+
+    mw = auth.AuthMiddleware([], admin_user_ids=[100], public_access=True, db=db)  # type: ignore[arg-type]
+    called: list[int] = []
+
+    async def nxt(event: Any, data: dict[str, Any]) -> str:
+        called.append(data["owner_id"])
+        return "ok"
+
+    assert await mw(nxt, SimpleNamespace(message=_DummyMessage(user_id=500), callback_query=None), {}) is None  # type: ignore[arg-type]
+    assert await mw(nxt, SimpleNamespace(message=_DummyMessage(user_id=100), callback_query=None), {}) == "ok"  # type: ignore[arg-type]
+    assert called == [100]
+
+
+async def test_caption_callback_and_expand_collapse_callback() -> None:
+    db = MemoryDatabase()
+    settings = Settings(_env_file=None)
+    bot = FakeBot()
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    queue = JobQueue(db, max_queue_size=10, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, db=db, queue=queue, notifier=notifier)  # type: ignore[arg-type]
+
+    # Seed a completed X job with 1 delivered item.
+    x_job = db.new_job_record(
+        job_id="a" * 32,
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=7,
+        original_url="https://x.com/user/status/1234567890",
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    assert await db.reserve_job(x_job, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await db.transition(x_job.id, JobState.RUNNING)
+    await db.transition(x_job.id, JobState.PREPARING, expected_count=1)
+    await db.transition(x_job.id, JobState.UPLOADING)
+    await db.record_delivery(x_job.id, 0, [0], "sent", [501])
+    await db.transition(x_job.id, JobState.COMPLETED)
+
+    cq = _DummyCallback(
+        user_id=42, data=keyboards.CAPTION_PREFIX + x_job.id, message=_DummyMessage(user_id=42), cq_id="cap-1"
+    )
+    await callbacks.on_caption(cq, ctx, owner_id=42)  # type: ignore[arg-type]
+    assert cq.answered[-1] == (messages.FETCHING_CAPTION, False)
+    assert queue.waiting_count == 1
+    cap_handle = queue.active_for(42)
+    assert cap_handle is not None and cap_handle.job.caption_only is True
+
+    # Test expand-caption / collapse-caption callback against stored CaptionExpansion.
+    tt_job = db.new_job_record(
+        job_id="b" * 32,
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=8,
+        original_url="https://www.tiktok.com/@u/video/9876543210",
+        platform=Platform.TIKTOK,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    assert await db.reserve_job(tt_job, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    db.caption_expansions[(tt_job.id, 888)] = (
+        CaptionExpansion(
+            preview="short...", full="full caption text", on_media=True, source_button_url=tt_job.original_url
+        ),
+        False,
+    )
+    msg_mock = SimpleNamespace(
+        chat=SimpleNamespace(id=42),
+        message_id=888,
+        edit_caption=AsyncMock(),
+        edit_text=AsyncMock(),
+    )
+    # Build a real Message subclass check bypass using MagicMock/spec=Message or actual Message?
+    # Use unittest.mock.MagicMock(spec=Message) so isinstance(..., Message) is True!
+    from unittest.mock import MagicMock
+
+    tg_msg = MagicMock(spec=Message)
+    tg_msg.chat = SimpleNamespace(id=42)
+    tg_msg.message_id = 888
+    tg_msg.edit_caption = AsyncMock()
+    cq_exp = _DummyCallback(user_id=42, data=keyboards.EXPAND_CAPTION_PREFIX + tt_job.id, message=tg_msg)
+    await callbacks.on_caption_view(cq_exp, ctx, owner_id=42)  # type: ignore[arg-type]
+    tg_msg.edit_caption.assert_awaited_once()
+    assert tg_msg.edit_caption.call_args.kwargs["caption"] == "full caption text"
+    del msg_mock
+
+
+# ------------------------------------------------------------------ 4. Fast Extractors (TikTok + Instagram Polaris/DASH)
+def test_fast_tiktok_and_instagram_parsers() -> None:
+    # TikTok video rehydration with statsV2, desc, bitrateInfo, and downloadAddr.
+    tt_payload = {
+        "__DEFAULT_SCOPE__": {
+            "webapp.video-detail": {
+                "statusCode": 0,
+                "itemInfo": {
+                    "itemStruct": {
+                        "id": "7123456789012345678",
+                        "desc": "Sunset walk #fyp",
+                        "statsV2": {
+                            "commentCount": "14",
+                            "shareCount": "22",
+                            "diggCount": "1200",
+                            "playCount": "55000",
+                        },
+                        "video": {
+                            "width": 720,
+                            "height": 1280,
+                            "duration": 15,
+                            "downloadAddr": "https://v16.tiktokcdn.com/download.mp4",
+                            "bitrateInfo": [
+                                {
+                                    "GearName": "normal_720_0",
+                                    "CodecType": "h264",
+                                    "Bitrate": 1_500_000,
+                                    "PlayAddr": {
+                                        "Width": 720,
+                                        "Height": 1280,
+                                        "DataSize": 2_000_000,
+                                        "UrlList": ["https://v16.tiktokcdn.com/play.mp4"],
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                },
+            }
+        }
+    }
+    res = parse_tiktok_rehydration(tt_payload, "7123456789012345678", cookie_header="ttwid=abc")
+    assert res is not None and not res.is_photo
+    assert res.download_source is not None and res.download_source.url == "https://v16.tiktokcdn.com/download.mp4"
+    assert res.stats is not None
+    assert res.stats.likes == 1200 and res.stats.views == 55000 and res.stats.description == "Sunset walk #fyp"
+
+    # TikTok statusCode 10204 -> ACCESS_RESTRICTED/tiktok_post_unavailable.
+    with pytest.raises(BotError) as exc_info:
+        parse_tiktok_rehydration(
+            {"__DEFAULT_SCOPE__": {"webapp.video-detail": {"statusCode": 10204}}}, "7123456789012345678"
+        )
+    assert exc_info.value.code is ErrorCode.ACCESS_RESTRICTED
+    assert exc_info.value.reason == "tiktok_post_unavailable"
+
+    # Instagram HTML with xig_polaris_media mixed carousel + DASH XML.
+    dash_xml = (
+        '<MPD mediaPresentationDuration="PT12.5S">'
+        "<Period>"
+        '<AdaptationSet contentType="video">'
+        '<Representation id="v1" mimeType="video/mp4" codecs="avc1.64001f" width="720" height="1280" bandwidth="1800000">'
+        "<BaseURL>https://scontent.cdninstagram.com/v.mp4</BaseURL>"
+        "</Representation>"
+        "</AdaptationSet>"
+        '<AdaptationSet contentType="audio">'
+        '<Representation id="a1" mimeType="audio/mp4" codecs="mp4a.40.2" bandwidth="128000">'
+        "<BaseURL>https://scontent.cdninstagram.com/a.m4a</BaseURL>"
+        "</Representation>"
+        "</AdaptationSet>"
+        "</Period>"
+        "</MPD>"
+    )
+    polaris_doc = {
+        "require": [
+            {
+                "xig_polaris_media": {
+                    "code": "CAbc12345",
+                    "if_not_gated_logged_out": {
+                        "code": "CAbc12345",
+                        "caption": {"text": "Hello from IG"},
+                        "like_count": 432,
+                        "comment_count": 19,
+                        "carousel_media_count": 2,
+                        "carousel_media": [
+                            {
+                                "pk": "101",
+                                "media_type": 1,
+                                "original_width": 1080,
+                                "original_height": 1350,
+                                "image_versions2": {
+                                    "candidates": [
+                                        {
+                                            "url": "https://scontent.cdninstagram.com/p1.jpg",
+                                            "width": 1080,
+                                            "height": 1350,
+                                        }
+                                    ]
+                                },
+                            },
+                            {
+                                "pk": "102",
+                                "media_type": 2,
+                                "has_audio": True,
+                                "video_dash_manifest": dash_xml,
+                                "original_width": 720,
+                                "original_height": 1280,
+                            },
+                        ],
+                    },
+                }
+            }
+        ]
+    }
+    html = f'<html><script type="application/json" data-sjs>{json.dumps(polaris_doc)}</script></html>'
+    ig = parse_instagram_html(html, "CAbc12345")
+    assert ig is not None and ig.count_verified is True and ig.expected_count == 2
+    assert [i.kind for i in ig.items] == [ItemKind.PHOTO, ItemKind.VIDEO]
+    assert ig.stats is not None and ig.stats.description == "Hello from IG" and ig.stats.likes == 432
+    assert any(f.has_video for f in ig.items[1].formats) and any(f.has_audio for f in ig.items[1].formats)
+
+
+# ------------------------------------------------------------------ 5. Rate Limiter & Fair Multi-Owner JobQueue
+def test_rate_limiter_minute_day_and_lru() -> None:
+    now = [1000.0]
+    rl = RateLimiter(per_minute=2, per_day=3, max_tracked_users=2, clock=lambda: now[0])
+
+    assert rl.check(1) == (True, 0)
+    assert rl.check(1) == (True, 0)
+    ok, retry = rl.check(1)
+    assert ok is False and retry > 0
+
+    now[0] += 61.0
+    assert rl.check(1) == (True, 0)
+    ok_day, retry_day = rl.check(1)
+    assert ok_day is False and retry_day > 3600
+
+    rl.check(2)
+    rl.check(3)
+    assert rl.tracked_users == 2
+
+
+async def test_job_queue_fair_scheduling_and_batch_cancel() -> None:
+    db = MemoryDatabase()
+    q = JobQueue(db, max_queue_size=20, max_active_per_user=1, max_concurrent=2)  # type: ignore[arg-type]
+    v = validate_url("https://www.instagram.com/reel/C1234567890/")
+
+    def make_handle(job_hex: str, owner_id: int, msg_id: int, req_key: str = "", batch: BatchPosition | None = None):
+        job = db.new_job_record(
+            job_id=job_hex,
+            owner_id=owner_id,
+            chat_id=owner_id,
+            origin_message_id=msg_id,
+            original_url=v.original_url,
+            platform=v.platform,
+            delivery_mode=DeliveryMode.MEDIA,
+            ttl_hours=24,
+            request_key=req_key,
+        )
+        req = ExtractionRequest(
+            job_id=f"{job_hex[:8]}-{job_hex[8:12]}-{job_hex[12:16]}-{job_hex[16:20]}-{job_hex[20:]}",  # type: ignore[arg-type]
+            owner_id=owner_id,
+            chat_id=owner_id,
+            origin_message_id=msg_id,
+            original_url=v.original_url,
+            extraction_url=v.extraction_url,
+            platform=v.platform,
+            delivery_mode=DeliveryMode.MEDIA,
+        )
+        return JobHandle(job=job, request=req, validated=v, batch=batch)
+
+    # Owner 1 submits a 2-link batch; Owner 2 submits 1 link.
+    b1 = make_handle("1" * 32, 1, 10, "batch:1", BatchPosition(1, 2))
+    b2 = make_handle("2" * 32, 1, 10, "batch:2", BatchPosition(2, 2))
+    assert (await q.submit_batch([b1, b2])).status is SubmitStatus.ACCEPTED
+
+    other = make_handle("3" * 32, 2, 20)
+    assert (await q.submit(other.job, other.request, v)).status is SubmitStatus.ACCEPTED
+
+    # First dequeue gives Owner 1's b1; second dequeue skips Owner 1's b2 and serves Owner 2 immediately!
+    got1 = await asyncio.wait_for(q.next_job(), timeout=1.0)
+    got2 = await asyncio.wait_for(q.next_job(), timeout=1.0)
+    assert got1.job.id == b1.job.id
+    assert got2.job.id == other.job.id
+
+    # Cancelling Owner 1 cancels b1 (starting) + b2 (queued).
+    res = await q.cancel_for_owner(1)
+    assert res.kind is CancelKind.QUEUED
+    assert res.queued_cancelled == 2
+    q.finish(got1)
+    q.finish(got2)
+    assert q.waiting_count == 0 and q.running_count == 0
+
+
+# ------------------------------------------------------------------ 6. End-to-End Pipelines (Video + Cache, /audio, X Caption)
+async def test_end_to_end_video_details_cache_audio_and_x_caption(tmp_path: Path) -> None:
+    db = MemoryDatabase()
+    settings = Settings(
+        _env_file=None,
+        work_dir=tmp_path / "jobs",
+        data_dir=tmp_path / "data",
+        media_cache_ttl_seconds=3600,
+        x_screenshot_warm=False,
+    )
+    bot = FakeBot()
+    workspaces = WorkspaceManager(settings.work_dir)
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    deliverer = TelegramDeliverer(bot, db, settings, workspaces)  # type: ignore[arg-type]
+    extractor = FakeVideoExtractor(
+        post_details=PostDetails(comments=5, likes=120, views=4500, description="Check this out")
+    )
+    runner = JobRunner(
+        settings=settings,
+        db=db,  # type: ignore[arg-type]
+        extractor=extractor,
+        deliverer=deliverer,
+        notifier=notifier,
+        workspaces=workspaces,
+    )
+
+    def _req(job_hex: str, v, msg_id: int, mode: DeliveryMode = DeliveryMode.MEDIA) -> ExtractionRequest:
+        return ExtractionRequest(
+            job_id=f"{job_hex[:8]}-{job_hex[8:12]}-{job_hex[12:16]}-{job_hex[16:20]}-{job_hex[20:]}",  # type: ignore[arg-type]
+            owner_id=42,
+            chat_id=42,
+            origin_message_id=msg_id,
+            original_url=v.original_url,
+            extraction_url=v.extraction_url,
+            platform=v.platform,
+            delivery_mode=mode,
+            post_hint=v.post_hint,
+        )
+
+    # A) Instagram Reel with Detailed view + reply-to-origin + entities + file_id cache hit on 2nd run.
+    v_ig = validate_url("https://www.instagram.com/reel/reel_abc123/")
+    j1 = db.new_job_record(
+        job_id="1" * 32,
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=100,
+        original_url=v_ig.original_url,
+        platform=v_ig.platform,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    assert await db.reserve_job(j1, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await notifier.ack(j1)
+    await runner.run(JobHandle(job=j1, request=_req(j1.id, v_ig, 100), validated=v_ig))
+    done1 = await db.get_job(j1.id)
+    assert done1 is not None and done1.state is JobState.COMPLETED
+    assert extractor.calls == 1
+    assert bot.sent_messages[0]["text"] == "Fetching media..."
+    assert bot.sent_messages[0]["reply_parameters"].message_id == 100
+    assert len(bot.deleted_messages) == 1
+    v_sent = bot.sent_videos[0]
+    assert v_sent["reply_parameters"].message_id == 100
+    assert "💬 5" in (v_sent["caption"] or "")
+    assert "Check this out" in (v_sent["caption"] or "")
+    assert (v_sent["caption"] or "").endswith("\nhttps://www.instagram.com/reel/reel_abc123/")
+    entity_types = {e.type for e in (v_sent["caption_entities"] or [])}
+    assert entity_types == {"expandable_blockquote"}
+    assert db.users[42]["downloads"] == 1
+
+    # 2nd run hits Telegram file_id cache and preserves cached post_details!
+    j2 = db.new_job_record(
+        job_id="2" * 32,
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=101,
+        original_url=v_ig.original_url,
+        platform=v_ig.platform,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    assert await db.reserve_job(j2, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(JobHandle(job=j2, request=_req(j2.id, v_ig, 101), validated=v_ig))
+    done2 = await db.get_job(j2.id)
+    assert done2 is not None and done2.state is JobState.COMPLETED
+    assert extractor.calls == 1  # served from cache!
+    assert isinstance(bot.sent_videos[1]["video"], str)
+    assert "Check this out" in (bot.sent_videos[1]["caption"] or "")
+
+    # B) /audio job delivers MP3 via send_audio.
+    j_aud = db.new_job_record(
+        job_id="3" * 32,
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=102,
+        original_url=v_ig.original_url,
+        platform=v_ig.platform,
+        delivery_mode=DeliveryMode.ORIGINAL,
+        ttl_hours=24,
+        inline_photos=False,
+        audio_only=True,
+    )
+    assert await db.reserve_job(j_aud, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(JobHandle(job=j_aud, request=_req(j_aud.id, v_ig, 102, DeliveryMode.ORIGINAL), validated=v_ig))
+    done_aud = await db.get_job(j_aud.id)
+    assert done_aud is not None and done_aud.state is JobState.COMPLETED
+    assert extractor.audio_calls == 1
+    assert len(bot.sent_audios) == 1
+    assert bot.sent_audios[0]["title"] == "Video audio"
+    assert bot.sent_audios[0]["caption"] == f"Original link: {v_ig.original_url}"
+
+    # C) X caption_only job captures screenshot, caches file_id, and reuses it on a 2nd request.
+    captures = 0
+
+    async def fake_prepare(job: JobRecord, post_id: str, workspace: Path) -> bytes:
+        nonlocal captures
+        captures += 1
+        return b"\x89PNG\r\n\x1a\nfake-screenshot"
+
+    deliverer.prepare_post_screenshot = fake_prepare  # type: ignore[method-assign]
+    v_x = validate_url("https://x.com/user/status/1234567890")
+    for idx, jid in enumerate(("4" * 32, "5" * 32), start=103):
+        j_cap = db.new_job_record(
+            job_id=jid,
+            owner_id=42,
+            chat_id=42,
+            origin_message_id=idx,
+            original_url=v_x.original_url,
+            platform=Platform.X,
+            delivery_mode=DeliveryMode.MEDIA,
+            ttl_hours=24,
+            caption_only=True,
+        )
+        assert await db.reserve_job(j_cap, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+        await runner.run(JobHandle(job=j_cap, request=_req(jid, v_x, idx), validated=v_x))
+        finished = await db.get_job(jid)
+        assert finished is not None and finished.state is JobState.COMPLETED
+    assert captures == 1
+    assert len(bot.sent_photos) == 2
+    assert isinstance(bot.sent_photos[1]["photo"], str)  # reused cached Telegram file_id!
+
+
+# ------------------------------------------------------------------ 7. Owner-only Reel Policy Check
+def test_check_manifest_allows_owner_reel_only_for_permitted_dm(tmp_path: Path) -> None:
+    cookies = tmp_path / "reel.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    settings = Settings(
+        _env_file=None,
+        admin_user_ids="100",
+        instagram_reel_cookies_file=cookies,
+    )
+    runner = JobRunner(
+        settings=settings,
+        db=MemoryDatabase(),  # type: ignore[arg-type]
+        extractor=FakeVideoExtractor(),
+        deliverer=None,  # type: ignore[arg-type]
+        notifier=None,  # type: ignore[arg-type]
+        workspaces=WorkspaceManager(tmp_path / "jobs"),
+    )
+    manifest = PostManifest(
+        platform=Platform.INSTAGRAM,
+        post_id="C123",
+        post_type=PostType.VIDEO,
+        access=Access.PERMITTED_OWNER,
+        expected_count=1,
+        count_verified=True,
+        items=[ItemDescriptor(source_item_id="C123", position=0, kind=ItemKind.VIDEO)],
+    )
+    ok_req = ExtractionRequest(
+        job_id="00000000-0000-4000-8000-000000000001",  # type: ignore[arg-type]
+        owner_id=100,
+        chat_id=100,
+        origin_message_id=1,
+        original_url="https://www.instagram.com/reel/C123/",
+        extraction_url="https://www.instagram.com/reel/C123/",
+        platform=Platform.INSTAGRAM,
+        delivery_mode=DeliveryMode.MEDIA,
+        post_hint="reel",
+    )
+    runner._check_manifest(manifest, ok_req)  # allowed
+
+    non_owner_req = ok_req.model_copy(update={"owner_id": 999, "chat_id": 999})
+    with pytest.raises(BotError) as err:
+        runner._check_manifest(manifest, non_owner_req)
+    assert err.value.code is ErrorCode.ACCESS_RESTRICTED
+
+
+# ------------------------------------------------------------------ 8. Real PostgreSQL Database & Migrations SQL Contracts
+async def test_postgres_migrations_and_sql_contracts() -> None:
+    sql_001 = (MIGRATIONS_DIR / "001_initial.sql").read_text(encoding="utf-8")
+    sql_002 = (MIGRATIONS_DIR / "002_tiktok_bot_parity.sql").read_text(encoding="utf-8")
+    assert "BIGINT" in sql_001 and "GLOB" not in sql_001
+    for token in (
+        "audio_only",
+        "caption_only",
+        "post_view",
+        "post_details_json",
+        "post_view_preferences",
+        "caption_expansions",
+        "SET DEFAULT TRUE",
+    ):
+        assert token in sql_002
+
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    mono = [100.0]
+    conn = FakeAsyncpgConn(
+        responses={
+            "SELECT name FROM schema_migrations": [],
+            "SELECT user_id FROM users WHERE is_banned": [{"user_id": 999}],
+            "SELECT NOT pg_is_in_recovery()": True,
+            "RETURNING is_banned": False,
+            "SELECT COUNT(*) FROM jobs WHERE owner_id": 0,
+            "FROM users": {"total_users": 15000, "dau_24h": 12000, "mau_30d": 28000, "banned_users": 3},
+            "FROM jobs WHERE created_at": {"jobs_24h": 45000, "completed_24h": 44000, "failed_24h": 1000},
+            "FROM media_cache WHERE expires_at": 3200,
+        }
+    )
+    pool = FakeAsyncpgPool(conn)
+    db = Database("postgresql://grabbit:pw@127.0.0.1/grabbit", clock=lambda: now, monotonic=lambda: mono[0], pool=pool)
+
+    applied = await db.migrate()
+    assert applied == ["001_initial.sql", "002_tiktok_bot_parity.sql"]
+    assert await db.is_user_banned(999) is True
+    assert await db.check_writable() is True
+
+    # Defaults match TiktokVideoGenerationBot: inline_photos=True, original_button=(X), post_view=DETAIL.
+    assert await db.inline_photos_enabled(555) is True
+    assert await db.original_button_enabled(555, Platform.X) is True
+    assert await db.original_button_enabled(555, Platform.TIKTOK) is False
+    assert await db.original_button_enabled(555, Platform.INSTAGRAM) is False
+    assert await db.get_post_view(555) is PostView.DETAIL
+
+    # reserve_job with max_active_per_user=None inserts 23 columns including audio_only, caption_only, post_view.
+    job = db.new_job_record(
+        job_id="b" * 32,
+        owner_id=555,
+        chat_id=555,
+        origin_message_id=9,
+        original_url="https://x.com/u/status/1",
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        audio_only=True,
+        post_view=PostView.SIMPLE,
+    )
+    assert await db.reserve_job(job, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    assert any("pg_advisory_xact_lock($1)" in sql for _, sql, _ in conn.calls)
+    insert_call = next(args for kind, sql, args in conn.calls if kind == "executemany" and "INSERT INTO jobs" in sql)
+    assert len(insert_call[0]) == 23
+
+    # media_cache persists & returns post_details_json.
+    entry = CachedPost(
+        platform=Platform.TIKTOK,
+        post_id="7123456789",
+        delivery_mode=DeliveryMode.MEDIA,
+        expected_count=1,
+        items=[CachedMediaItem(position=0, kind=ItemKind.VIDEO, send_as="video", file_id="fid_1", size_bytes=1000)],
+        post_details=PostDetails(likes=100, views=5000, description="hello"),
+    )
+    await db.put_media_cache(entry, ttl_seconds=3600)
+    assert any("post_details_json" in sql for _, sql, _ in conn.calls)
+    hit = await db.get_media_cache(Platform.TIKTOK, "7123456789", DeliveryMode.MEDIA)
+    assert hit is not None and hit.post_details is not None and hit.post_details.likes == 100
+
+    # get_stats uses uppercase 'COMPLETED' and 'FAILED' matching JobState enum values.
+    stats = await db.get_stats()
+    assert stats.completed_24h == 44000 and stats.failed_24h == 1000
+    stats_sql = next(sql for _, sql, _ in conn.calls if "FROM jobs WHERE created_at" in sql)
+    assert "'COMPLETED'" in stats_sql and "'FAILED'" in stats_sql
+
+    # purge_expired removes expired in-memory cache entries.
+    db._clock = lambda: now + timedelta(hours=2)
+    await db.purge_expired()
+    assert len(db._media_mem) == 0
+
+
+# ------------------------------------------------------------------ 9. 30k-User Scale & Reliability Hardening
+async def test_scale_hardening_queue_caps_single_flight_cooldown_dns_and_fast_api(tmp_path: Path) -> None:
+    import socket
+
+    from app.core.deadline import Deadline
+    from app.core.net_guard import resolve_public
+    from app.extractors.base import DiscoveryCache
+    from app.extractors.fast_api import FastApiClient, parse_syndication
+
+    # 1. NATIVE_HEVC defaults to True and DiscoveryCache defaults to 128.
+    assert Settings(_env_file=None).native_hevc is True
+    assert DiscoveryCache()._capacity == 128
+
+    # 2. Batch rate-limit charges daily cost + per-user queue cap stops queue DoS + caption dedup stops click spam.
+    rl = RateLimiter(per_minute=6, per_day=30)
+    assert rl.check(1, cost=20) == (True, 0)
+    assert rl.check(1, cost=20)[0] is False  # 20 + 20 > 30 daily cap!
+    assert rl.check(1, cost=10) == (True, 0)  # 20 + 10 == 30 fits!
+
+    db = MemoryDatabase()
+    settings = Settings(_env_file=None, max_queue_size=500, x_screenshot_warm=False)
+    bot = FakeBot()
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    queue = JobQueue(db, max_queue_size=500, max_active_per_user=1, max_concurrent=16)  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, db=db, queue=queue, notifier=notifier, rate_limiter=RateLimiter(6, 80))  # type: ignore[arg-type]
+
+    batch_text = "\n".join(f"https://x.com/u/status/{20_000 + i}" for i in range(MAX_BATCH_LINKS))
+    m1 = _DummyMessage(user_id=77, message_id=1, text=batch_text)
+    await handlers.on_text(m1, ctx, owner_id=77)  # type: ignore[arg-type]
+    assert queue.waiting_count == MAX_BATCH_LINKS
+
+    # Second batch from same user is rejected by per-user waiting cap (20) rather than flooding global queue!
+    m2 = _DummyMessage(user_id=77, message_id=2, text=batch_text)
+    await handlers.on_text(m2, ctx, owner_id=77)  # type: ignore[arg-type]
+    assert queue.waiting_count == MAX_BATCH_LINKS
+    assert m2.answers[-1][0] == messages.ALREADY_RUNNING
+
+    # Caption click spam: 10 clicks on same completed X job only queues 1 caption_only job and rate-limits after 6.
+    x_job = db.new_job_record(
+        job_id="c" * 32,
+        owner_id=88,
+        chat_id=88,
+        origin_message_id=1,
+        original_url="https://x.com/u/status/1234567890",
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    assert await db.reserve_job(x_job, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await db.transition(x_job.id, JobState.RUNNING)
+    await db.transition(x_job.id, JobState.PREPARING, expected_count=1)
+    await db.transition(x_job.id, JobState.UPLOADING)
+    await db.record_delivery(x_job.id, 0, [0], "sent", [900])
+    await db.transition(x_job.id, JobState.COMPLETED)
+
+    for i in range(10):
+        cq = _DummyCallback(
+            user_id=88, data=keyboards.CAPTION_PREFIX + x_job.id, message=_DummyMessage(user_id=88), cq_id=f"c-{i}"
+        )
+        await callbacks.on_caption(cq, ctx, owner_id=88)  # type: ignore[arg-type]
+    assert sum(1 for h in queue._waiting.values() if h.job.owner_id == 88) == 1
+
+    # 3. Single-flight coalescing + PostDetails(description="") sentinel: 20 concurrent users -> 1 extraction total!
+    db_sf = MemoryDatabase()
+    s_sf = Settings(
+        _env_file=None,
+        work_dir=tmp_path / "sf_jobs",
+        data_dir=tmp_path / "sf_data",
+        media_cache_ttl_seconds=3600,
+        x_screenshot_warm=False,
+    )
+    bot_sf = FakeBot()
+    ws_sf = WorkspaceManager(s_sf.work_dir)
+    n_sf = TelegramNotifier(bot_sf, db_sf)  # type: ignore[arg-type]
+    d_sf = TelegramDeliverer(bot_sf, db_sf, s_sf, ws_sf)  # type: ignore[arg-type]
+
+    class _SlowViralExtractor(FakeVideoExtractor):
+        async def discover(self, request, workspace, deadline):
+            await asyncio.sleep(0.05)
+            return await super().discover(request, workspace, deadline)
+
+    ex_sf = _SlowViralExtractor(post_details=None)
+    runner_sf = JobRunner(
+        settings=s_sf,
+        db=db_sf,  # type: ignore[arg-type]
+        extractor=ex_sf,
+        deliverer=d_sf,
+        notifier=n_sf,
+        workspaces=ws_sf,
+    )
+    v_ig = validate_url("https://www.instagram.com/reel/reel_abc123/")
+
+    async def _run_viral(uid: int) -> JobState:
+        jhex = f"{uid:032x}"
+        job = db_sf.new_job_record(
+            job_id=jhex,
+            owner_id=uid,
+            chat_id=uid,
+            origin_message_id=1,
+            original_url=v_ig.original_url,
+            platform=v_ig.platform,
+            delivery_mode=DeliveryMode.MEDIA,
+            ttl_hours=24,
+        )
+        await db_sf.reserve_job(job, max_active_per_user=None)
+        req = ExtractionRequest(
+            job_id=f"{jhex[:8]}-{jhex[8:12]}-{jhex[12:16]}-{jhex[16:20]}-{jhex[20:]}",  # type: ignore[arg-type]
+            owner_id=uid,
+            chat_id=uid,
+            origin_message_id=1,
+            original_url=v_ig.original_url,
+            extraction_url=v_ig.extraction_url,
+            platform=v_ig.platform,
+            delivery_mode=DeliveryMode.MEDIA,
+            post_hint=v_ig.post_hint,
+        )
+        await runner_sf.run(JobHandle(job, req, v_ig))
+        fin = await db_sf.get_job(job.id)
+        assert fin is not None
+        return fin.state
+
+    states = await asyncio.gather(*(_run_viral(u) for u in range(1, 21)))
+    assert all(st is JobState.COMPLETED for st in states)
+    assert ex_sf.calls == 1  # Single-flight + sentinel prevented ALL 19 duplicate extractions & discover() calls!
+
+    # 4. Smart TikTok cooldown: 1 solitary 429 does NOT trip global blackout.
+    err_429 = BotError(ErrorCode.RATE_LIMITED, "429", reason="http_429", retry_after=60.0)
+    first_out = runner_sf._pause_tiktok(err_429)
+    assert first_out.reason == "http_429"
+    assert runner_sf._tiktok_retry_at == 0.0
+    second_out = runner_sf._pause_tiktok(err_429)
+    assert second_out.reason == "tiktok_cooldown"
+    assert runner_sf._tiktok_retry_at > 0.0
+
+    # 5. Transient DNS failure maps to retryable DOWNLOAD_TIMEOUT, while private IP still raises INVALID_URL.
+    async def _fail_dns(_host: str) -> list[str]:
+        raise socket.gaierror("temporary dns failure")
+
+    with pytest.raises(BotError) as dns_err:
+        await resolve_public("example.com", resolver=_fail_dns)
+    assert dns_err.value.code is ErrorCode.DOWNLOAD_TIMEOUT and dns_err.value.auto_retryable is True
+
+    with pytest.raises(BotError) as ssrf_err:
+        await resolve_public("127.0.0.1")
+    assert ssrf_err.value.code is ErrorCode.INVALID_URL and ssrf_err.value.reason == "unsafe_destination"
+
+    # 6. Fast-API exits: TikTok 10231, X Syndication Tombstone, and Syndication text-only when FxTwitter times out.
+    with pytest.raises(BotError) as tt_10231:
+        parse_tiktok_rehydration(
+            {"__DEFAULT_SCOPE__": {"webapp.video-detail": {"statusCode": 10231}}}, "7123456789012345678"
+        )
+    assert tt_10231.value.code is ErrorCode.NOT_FOUND_OR_EXPIRED
+
+    tomb_del = parse_syndication(
+        {"__typename": "TweetTombstone", "tombstone": {"text": {"text": "This Post was deleted by the Post author."}}},
+        "12345",
+    )
+    assert tomb_del is not None and tomb_del.not_found is True
+
+    tomb_age = parse_syndication(
+        {"__typename": "TweetTombstone", "tombstone": {"text": {"text": "Age-restricted adult content."}}},
+        "12345",
+    )
+    assert tomb_age is None
+
+    fc = FastApiClient()
+
+    async def _fake_get_json(url: str, deadline: Deadline):
+        if "fxtwitter" in url:
+            return 0, None
+        return 200, {"__typename": "Tweet", "id_str": "12345", "text": "just text"}
+
+    fc._get_json = _fake_get_json  # type: ignore[method-assign]
+    x_text = await fc.discover_x("12345", "user", Deadline(5), hedge_delay=0.01)
+    assert x_text is not None and x_text.text_only is True
+
+    # 7. Database preference LRU cache fetches once then serves subsequent preference reads with 0 acquires.
+    conn_p = FakeAsyncpgConn()
+    acquires = [0]
+
+    class _CountPool(FakeAsyncpgPool):
+        def acquire(self):
+            acquires[0] += 1
+            return super().acquire()
+
+    pg_db = Database("postgresql://grabbit:pw@127.0.0.1/grabbit", pool=_CountPool(conn_p))
+    assert await pg_db.get_delivery_mode(777, DeliveryMode.MEDIA) is DeliveryMode.MEDIA
+    assert acquires[0] == 1
+    assert await pg_db.get_video_cap(777) is None
+    assert await pg_db.inline_photos_enabled(777) is True
+    assert await pg_db.get_post_view(777) is PostView.DETAIL
+    assert await pg_db.original_button_enabled(777, Platform.X) is True
+    assert acquires[0] == 1  # Zero extra DB round-trips!
+    await pg_db.set_post_view(777, PostView.SIMPLE)
+    assert await pg_db.get_post_view(777) is PostView.SIMPLE
+    assert acquires[0] == 2  # Write-through updated cache immediately!

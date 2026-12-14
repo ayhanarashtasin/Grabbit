@@ -1,0 +1,9 @@
+# Force LF everywhere so shell scripts and source files stay clean across Windows and Linux VPS deployments.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.mp4 binary
+*.webm binary
+*.sqlite binary
