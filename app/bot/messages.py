@@ -7,6 +7,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from app.bot.i18n import DEFAULT_LANG, t
 from app.core.contracts import JobRecord, JobState, Platform
 from app.core.errors import BotError, ErrorCode
 from app.core.job_queue import MAX_BATCH_LINKS, BatchPosition
@@ -102,10 +103,50 @@ SETTINGS_SECTION_TEXT = {
 }
 
 
-def fetching_text(job: JobRecord) -> str:
+def tr(lang: str | None, key: str, default: str) -> str:
+    """Use the exact English constant unless a non-English language is selected."""
+    return default if lang in (None, DEFAULT_LANG) else t(lang, key)
+
+
+def start_text(lang: str | None = None) -> str:
+    return tr(lang, "start", START_TEXT)
+
+
+def settings_text(lang: str | None = None) -> str:
+    return tr(lang, "settings_text", SETTINGS_TEXT)
+
+
+def choose_language_text(lang: str | None = None) -> str:
+    return t(lang, "choose_language")
+
+
+_STATUS_KEYS = {
+    FETCHING: "fetching",
+    FETCHING_AUDIO: "fetching_audio",
+    FETCHING_CAPTION: "fetching_caption",
+    LINK_QUEUED: "link_queued",
+    SENDING: "sending",
+}
+
+
+def localize_status(text: str, lang: str | None) -> str:
+    if lang in (None, DEFAULT_LANG):
+        return text
+    key = _STATUS_KEYS.get(text)
+    if key is not None:
+        return t(lang, key)
+    if ": " in text and text.startswith("Processing "):
+        prefix, sep, tail = text.partition(": ")
+        tail_key = _STATUS_KEYS.get(tail)
+        if tail_key is not None:
+            return f"{prefix}{sep}{t(lang, tail_key)}"
+    return text
+
+
+def fetching_text(job: JobRecord, *, lang: str | None = None) -> str:
     if job.caption_only:
-        return FETCHING_CAPTION
-    return FETCHING_AUDIO if job.audio_only else FETCHING
+        return tr(lang, "fetching_caption", FETCHING_CAPTION)
+    return tr(lang, "fetching_audio", FETCHING_AUDIO) if job.audio_only else tr(lang, "fetching", FETCHING)
 
 
 def batch_receipt(*, queued: int, total: int, skipped: Sequence[tuple[int, BotError]]) -> str:
@@ -206,8 +247,27 @@ _CODE_TEXT = {
 }
 
 
-def error_text(err: BotError) -> str:
+_LOCALIZED_CODES = {
+    ErrorCode.INVALID_URL: "err_invalid_url",
+    ErrorCode.UNSUPPORTED_POST: "err_unsupported_post",
+    ErrorCode.NOT_FOUND_OR_EXPIRED: "err_not_found",
+    ErrorCode.ACCESS_RESTRICTED: "err_access_restricted",
+    ErrorCode.RATE_LIMITED: "err_rate_limited",
+    ErrorCode.DOWNLOAD_TIMEOUT: "err_timeout",
+    ErrorCode.FILE_TOO_LARGE: "err_too_large",
+    ErrorCode.UPLOAD_FAILED: "err_upload_failed",
+    ErrorCode.CANCELLED: "cancelled",
+    ErrorCode.UNAUTHORIZED: "action_not_allowed",
+    ErrorCode.INTERNAL_ERROR: "internal_error",
+}
+
+
+def error_text(err: BotError, *, lang: str | None = None) -> str:
     """User-facing text for an error. Never includes `err.detail` (internal, may hold URLs)."""
+    if lang not in (None, DEFAULT_LANG):
+        code_key = _LOCALIZED_CODES.get(err.code)
+        if code_key is not None:
+            return t(lang, code_key)
     if err.reason:
         special = _REASON_TEXT.get((err.code.value, err.reason))
         if special:
@@ -247,7 +307,7 @@ def _human_positions(positions: Sequence[int]) -> str:
     return "Items " + ", ".join(str(n) for n in nums)
 
 
-def final_text(r: FinalReport) -> str | None:
+def final_text(r: FinalReport, *, lang: str | None = None) -> str | None:
     """Text for the final status message, or None when the status message should just be removed."""
     link = original_link_line(r.original_url)
     s = r.state
@@ -284,13 +344,15 @@ def final_text(r: FinalReport) -> str | None:
             f"I did not resend them.{confirmed} Check this chat, then tap Retry if something is missing.\n{link}"
         )
     if s is JobState.CANCELLED:
+        if lang not in (None, DEFAULT_LANG) and not r.delivered:
+            return t(lang, "cancelled")
         tail = f" {r.delivered} item{'s' if r.delivered != 1 else ''} had already been sent." if r.delivered else ""
         return f"Cancelled.{tail}"
     if s is JobState.INTERRUPTED:
         tail = f" {r.delivered} item{'s' if r.delivered != 1 else ''} had already been sent." if r.delivered else ""
         return f"The bot restarted while this was running.{tail} Tap Retry to try again.\n{link}"
     # FAILED
-    text = error_text(r.error) if r.error else INTERNAL_ERROR
+    text = error_text(r.error, lang=lang) if r.error else tr(lang, "internal_error", INTERNAL_ERROR)
     if r.delivered:
         text += f" {r.delivered} item{'s' if r.delivered != 1 else ''} had already been sent."
     return text

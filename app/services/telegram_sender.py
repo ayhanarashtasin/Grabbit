@@ -273,7 +273,8 @@ class TelegramDeliverer:
             log_event(log, logging.INFO, "item not deliverable", job_id=job.id, position=r.position, code=r.code.value)
 
         stop = False
-        keyboard = None if plan.link_message else media_keyboard(job, original=plan.button_on_media)
+        lang = await self._db.get_language(job.owner_id)
+        keyboard = None if plan.link_message else media_keyboard(job, original=plan.button_on_media, lang=lang)
         for batch_index, step in enumerate(plan.steps):
             if stop:  # an earlier batch had an uncertain/blocked outcome: do not pile more sends on top
                 for pos in step.positions:
@@ -319,7 +320,8 @@ class TelegramDeliverer:
 
         acc = _Accumulator()
         stop = False
-        kb = None if attribution.link_message else media_keyboard(job, original=attribution.button_on_media)
+        lang = await self._db.get_language(job.owner_id)
+        kb = None if attribution.link_message else media_keyboard(job, original=attribution.button_on_media, lang=lang)
         for batch_index, (batch, caption) in enumerate(zip(batches, attribution.captions, strict=True)):
             positions = [i.position for i in batch]
             if stop:
@@ -424,7 +426,8 @@ class TelegramDeliverer:
         )
         positions = [i.position for i in ordered]
         specs = [SendItem(SendAs.VIDEO, i.url, i.width, i.height, i.duration) for i in ordered]
-        keyboard = None if attribution.link_message else media_keyboard(job, original=False)
+        lang = await self._db.get_language(job.owner_id)
+        keyboard = None if attribution.link_message else media_keyboard(job, original=False, lang=lang)
         try:
             sent = await self._send_batch(
                 job,
@@ -855,7 +858,7 @@ class TelegramDeliverer:
     async def _send_link_text(self, job: JobRecord, link_text: str, with_button: bool, acc: _Accumulator) -> None:
         """The separate source-link message under an album. The media is already delivered, so a failure
         here is logged and never changes the outcome."""
-        keyboard = media_keyboard(job, original=with_button)
+        keyboard = media_keyboard(job, original=with_button, lang=await self._db.get_language(job.owner_id))
         reply = ReplyParameters(message_id=job.origin_message_id, allow_sending_without_reply=True)
         try:
             msg = await self._bot.send_message(

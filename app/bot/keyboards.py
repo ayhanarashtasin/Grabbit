@@ -11,6 +11,7 @@ import re
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.bot import messages
+from app.bot.i18n import DEFAULT_LANG, LANGUAGE_LABELS, LANGUAGES, t
 from app.core.contracts import CaptionExpansion, DeliveryMode, JobRecord, Platform, PostView
 
 ORIGINAL_PREFIX = "orig:"
@@ -20,6 +21,7 @@ CAPTION_PREFIX = "caption:"
 EXPAND_CAPTION_PREFIX = "expand-caption:"
 COLLAPSE_CAPTION_PREFIX = "collapse-caption:"
 SETTINGS_PREFIX = "set:"
+LANG_PREFIX = "lang:"
 _JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -43,23 +45,34 @@ def original_keyboard(job_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[_original_button(job_id)]])
 
 
-def _original_button(job_id: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=messages.ORIGINAL_BUTTON, callback_data=original_data(job_id))
+def _original_button(job_id: str, *, lang: str | None = None) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text=messages.tr(lang, "original_files", messages.ORIGINAL_BUTTON), callback_data=original_data(job_id)
+    )
 
 
-def media_keyboard(job: JobRecord, *, original: bool) -> InlineKeyboardMarkup | None:
+def media_keyboard(job: JobRecord, *, original: bool, lang: str | None = None) -> InlineKeyboardMarkup | None:
     buttons = []
     if original:
-        buttons.append(_original_button(job.id))
+        buttons.append(_original_button(job.id, lang=lang))
     if job.platform is Platform.X:
-        buttons.append(InlineKeyboardButton(text=messages.CAPTION_BUTTON, callback_data=CAPTION_PREFIX + job.id))
+        buttons.append(
+            InlineKeyboardButton(
+                text=messages.tr(lang, "caption_button", messages.CAPTION_BUTTON), callback_data=CAPTION_PREFIX + job.id
+            )
+        )
     return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
 
 
 def caption_view_keyboard(
-    job: JobRecord, caption: CaptionExpansion, *, original: bool, expanded: bool = False
+    job: JobRecord,
+    caption: CaptionExpansion,
+    *,
+    original: bool,
+    expanded: bool = False,
+    lang: str | None = None,
 ) -> InlineKeyboardMarkup:
-    base = media_keyboard(job, original=original)
+    base = media_keyboard(job, original=original, lang=lang)
     rows = list(base.inline_keyboard) if base else []
     if caption.source_button_url:
         rows.append([InlineKeyboardButton(text="Open TikTok", url=caption.source_button_url)])
@@ -68,32 +81,62 @@ def caption_view_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def retry_keyboard(job_id: str) -> InlineKeyboardMarkup:
+def retry_keyboard(job_id: str, *, lang: str | None = None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text=messages.RETRY_BUTTON, callback_data=retry_data(job_id))]]
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=messages.tr(lang, "retry", messages.RETRY_BUTTON), callback_data=retry_data(job_id)
+                )
+            ]
+        ]
     )
 
 
+def language_keyboard(*, source: str = "start", back: bool = False, lang: str | None = None) -> InlineKeyboardMarkup:
+    """15x2 grid of all 30 supported languages, matching the onboarding screenshot."""
+    rows = [
+        [
+            InlineKeyboardButton(text=label, callback_data=f"{LANG_PREFIX}{code}:{source}")
+            for code, label in LANGUAGES[i : i + 2]
+        ]
+        for i in range(0, len(LANGUAGES), 2)
+    ]
+    if back:
+        rows.append([InlineKeyboardButton(text=t(lang, "back"), callback_data=SETTINGS_PREFIX + "menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def settings_keyboard(
-    current: DeliveryMode, inline_photos: bool, view: PostView, *, section: str | None = None
+    current: DeliveryMode,
+    inline_photos: bool,
+    view: PostView,
+    *,
+    section: str | None = None,
+    lang: str | None = None,
 ) -> InlineKeyboardMarkup:
     def button(text: str, choice: str, selected: bool = False) -> InlineKeyboardButton:
         return InlineKeyboardButton(text=("✓ " if selected else "") + text, callback_data=SETTINGS_PREFIX + choice)
 
+    if section == "language":
+        return language_keyboard(source="set", back=True, lang=lang)
+
     video_is_playable = current is DeliveryMode.MEDIA
     detailed = view is PostView.DETAIL
-    playable_label, original_video_label = "Playable media", "Original files"
-    inline_label, original_photo_label = "Inline photos", "Original photo files"
-    simple_label, detailed_label = "Simple", "Detailed"
+    playable_label, original_video_label = t(lang, "playable_media"), t(lang, "original_files")
+    inline_label, original_photo_label = t(lang, "inline_photos"), t(lang, "original_photo_files")
+    simple_label, detailed_label = t(lang, "simple"), t(lang, "detailed")
     if section is None:
         video = playable_label if video_is_playable else original_video_label
         photo = inline_label if inline_photos else original_photo_label
         reply = detailed_label if detailed else simple_label
+        current_lang_label = LANGUAGE_LABELS.get(lang or DEFAULT_LANG, LANGUAGE_LABELS[DEFAULT_LANG])
         return InlineKeyboardMarkup(
             inline_keyboard=[
-                [button(f"Video delivery: {video} ›", "section:video")],
-                [button(f"Photo delivery: {photo} ›", "section:photo")],
-                [button(f"TikTok & Instagram view: {reply} ›", "section:view")],
+                [button(f"{t(lang, 'video_delivery')}: {video} ›", "section:video")],
+                [button(f"{t(lang, 'photo_delivery')}: {photo} ›", "section:photo")],
+                [button(f"{t(lang, 'view_setting')}: {reply} ›", "section:view")],
+                [button(f"{t(lang, 'language_label')}: {current_lang_label} ›", "section:language")],
             ]
         )
 
@@ -111,4 +154,4 @@ def settings_keyboard(
             button(detailed_label, "view:detail", detailed),
         ],
     }
-    return InlineKeyboardMarkup(inline_keyboard=[options[section], [button("‹ All settings", "menu")]])
+    return InlineKeyboardMarkup(inline_keyboard=[options[section], [button(t(lang, "all_settings"), "menu")]])

@@ -18,14 +18,17 @@ from aiogram.types import CallbackQuery, Message
 
 from app.bot import messages
 from app.bot.context import AppContext
+from app.bot.i18n import LANGUAGE_LABELS, SUPPORTED_LANGS, t
 from app.bot.keyboards import (
     CAPTION_PREFIX,
     COLLAPSE_CAPTION_PREFIX,
     EXPAND_CAPTION_PREFIX,
+    LANG_PREFIX,
     ORIGINAL_PREFIX,
     RETRY_PREFIX,
     SETTINGS_PREFIX,
     caption_view_keyboard,
+    language_keyboard,
     parse_job_callback,
     settings_keyboard,
 )
@@ -75,16 +78,27 @@ async def _answer(cq: CallbackQuery, text: str | None = None, *, alert: bool = F
 
 
 # --------------------------------------------------------------------------------------
-async def on_settings(cq: CallbackQuery, ctx: AppContext, owner_id: int) -> None:
+async def on_settings(cq: CallbackQuery, ctx: AppContext, owner_id: int, lang: str | None = None) -> None:
     choice = (cq.data or "")[len(SETTINGS_PREFIX) :]
+    if choice == "section:language":
+        await _answer(cq)
+        if cq.message is not None and hasattr(cq.message, "edit_text"):
+            try:
+                await cq.message.edit_text(
+                    messages.choose_language_text(lang),
+                    reply_markup=language_keyboard(source="set", back=True, lang=lang),
+                )
+            except Exception as exc:
+                log_event(log, logging.DEBUG, "language menu not edited", error_type=type(exc).__name__)
+        return
     section = None
-    notice: str | None = messages.SETTINGS_SAVED
+    notice: str | None = messages.tr(lang, "saved", messages.SETTINGS_SAVED)
     if choice == "menu":
         notice = None
     elif choice.startswith("section:"):
         section = choice.removeprefix("section:")
         if section not in messages.SETTINGS_SECTION_TEXT:
-            await _answer(cq, messages.ACTION_NOT_ALLOWED)
+            await _answer(cq, messages.tr(lang, "action_not_allowed", messages.ACTION_NOT_ALLOWED))
             return
         notice = None
     elif choice in {"photo:source", "photo:inline", "photo:both"}:
@@ -96,7 +110,7 @@ async def on_settings(cq: CallbackQuery, ctx: AppContext, owner_id: int) -> None
         try:
             mode = DeliveryMode(choice)
         except ValueError:
-            await _answer(cq, messages.ACTION_NOT_ALLOWED)
+            await _answer(cq, messages.tr(lang, "action_not_allowed", messages.ACTION_NOT_ALLOWED))
             return
         await ctx.db.set_delivery_mode(owner_id, mode)
     mode = await ctx.db.get_delivery_mode(owner_id, ctx.settings.default_delivery_mode)
@@ -106,44 +120,85 @@ async def on_settings(cq: CallbackQuery, ctx: AppContext, owner_id: int) -> None
     if cq.message is not None and hasattr(cq.message, "edit_text"):
         try:
             await cq.message.edit_text(
-                messages.SETTINGS_SECTION_TEXT[section] if section is not None else messages.SETTINGS_TEXT,
-                reply_markup=settings_keyboard(mode, inline_photos, view, section=section),
+                messages.SETTINGS_SECTION_TEXT[section] if section is not None else messages.settings_text(lang),
+                reply_markup=settings_keyboard(mode, inline_photos, view, section=section, lang=lang),
             )
         except Exception as exc:
             log_event(log, logging.DEBUG, "settings message not edited", error_type=type(exc).__name__)
 
 
-async def on_original(cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False) -> None:
-    await _follow_up(cq, ctx, owner_id, prefix=ORIGINAL_PREFIX, original=True, is_admin=is_admin)
+async def on_language(cq: CallbackQuery, ctx: AppContext, owner_id: int) -> None:
+    payload = (cq.data or "")[len(LANG_PREFIX) :]
+    code, sep, source = payload.partition(":")
+    if not sep or code not in SUPPORTED_LANGS or source not in {"start", "set", "pick"}:
+        await _answer(cq, messages.ACTION_NOT_ALLOWED)
+        return
+    await ctx.db.set_language(owner_id, code)
+    await _answer(cq, t(code, "saved"))
+    if cq.message is None or not hasattr(cq.message, "edit_text"):
+        return
+    try:
+        if source == "start":
+            await cq.message.edit_text(messages.start_text(code), reply_markup=None)
+        elif source == "set":
+            mode = await ctx.db.get_delivery_mode(owner_id, ctx.settings.default_delivery_mode)
+            inline_photos = await ctx.db.inline_photos_enabled(owner_id)
+            view = await ctx.db.get_post_view(owner_id)
+            await cq.message.edit_text(
+                messages.settings_text(code),
+                reply_markup=settings_keyboard(mode, inline_photos, view, lang=code),
+            )
+        else:
+            await cq.message.edit_text(f"✓ {LANGUAGE_LABELS[code]}\n{t(code, 'saved')}", reply_markup=None)
+    except Exception as exc:
+        log_event(log, logging.DEBUG, "language confirmation not edited", error_type=type(exc).__name__)
 
 
-async def on_retry(cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False) -> None:
-    await _follow_up(cq, ctx, owner_id, prefix=RETRY_PREFIX, original=False, is_admin=is_admin)
+async def on_original(
+    cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
+    await _follow_up(cq, ctx, owner_id, prefix=ORIGINAL_PREFIX, original=True, is_admin=is_admin, lang=lang)
 
 
-async def on_caption(cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False) -> None:
-    await _follow_up(cq, ctx, owner_id, prefix=CAPTION_PREFIX, original=False, caption=True, is_admin=is_admin)
+async def on_retry(
+    cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
+    await _follow_up(cq, ctx, owner_id, prefix=RETRY_PREFIX, original=False, is_admin=is_admin, lang=lang)
 
 
-async def on_caption_view(cq: CallbackQuery, ctx: AppContext, owner_id: int) -> None:
+async def on_caption(
+    cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
+    await _follow_up(
+        cq, ctx, owner_id, prefix=CAPTION_PREFIX, original=False, caption=True, is_admin=is_admin, lang=lang
+    )
+
+
+async def on_caption_view(cq: CallbackQuery, ctx: AppContext, owner_id: int, lang: str | None = None) -> None:
     data = cq.data or ""
     expanded = data.startswith(EXPAND_CAPTION_PREFIX)
     job_id = parse_job_callback(data, EXPAND_CAPTION_PREFIX if expanded else COLLAPSE_CAPTION_PREFIX)
     if job_id is None or not isinstance(cq.message, Message):
-        await _answer(cq, messages.ACTION_EXPIRED)
+        await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
         return
     try:
         job = await authorize_job_callback(ctx.db, job_id, user_id=owner_id, chat_id=cq.message.chat.id)
     except BotError as err:
         denied = err.code is ErrorCode.UNAUTHORIZED
-        await _answer(cq, messages.ACTION_NOT_ALLOWED if denied else messages.ACTION_EXPIRED, alert=denied)
+        await _answer(
+            cq,
+            messages.tr(lang, "action_not_allowed", messages.ACTION_NOT_ALLOWED)
+            if denied
+            else messages.tr(lang, "action_expired", messages.ACTION_EXPIRED),
+            alert=denied,
+        )
         return
     saved = await ctx.db.get_caption_expansion(job.id, cq.message.message_id)
     if saved is None:
-        await _answer(cq, messages.ACTION_EXPIRED)
+        await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
         return
     caption, original = saved
-    keyboard = caption_view_keyboard(job, caption, original=original, expanded=expanded)
+    keyboard = caption_view_keyboard(job, caption, original=original, expanded=expanded, lang=lang)
     text = caption.full if expanded else caption.preview
     try:
         if caption.on_media:
@@ -152,13 +207,13 @@ async def on_caption_view(cq: CallbackQuery, ctx: AppContext, owner_id: int) -> 
             await cq.message.edit_text(text, reply_markup=keyboard)
     except TelegramBadRequest as exc:
         if "message is not modified" not in exc.message.lower():
-            await _answer(cq, messages.ACTION_EXPIRED)
+            await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
             return
     await _answer(cq)
 
 
-async def on_unknown(cq: CallbackQuery) -> None:
-    await _answer(cq, messages.ACTION_EXPIRED)
+async def on_unknown(cq: CallbackQuery, lang: str | None = None) -> None:
+    await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
 
 
 @dataclass(frozen=True)
@@ -178,24 +233,33 @@ async def trigger_follow_up(
     original: bool,
     caption: bool = False,
     is_admin: bool = False,
+    lang: str | None = None,
 ) -> FollowUpOutcome:
     """Validate and enqueue an Original files, caption, or Retry request."""
     if job_id is None:
-        return FollowUpOutcome(error_text=messages.ACTION_EXPIRED)
+        return FollowUpOutcome(error_text=messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
     try:
         job = await authorize_job_callback(ctx.db, job_id, user_id=user_id, chat_id=chat_id)
     except BotError as err:
-        text = messages.ACTION_NOT_ALLOWED if err.code is ErrorCode.UNAUTHORIZED else messages.ACTION_EXPIRED
+        text = (
+            messages.tr(lang, "action_not_allowed", messages.ACTION_NOT_ALLOWED)
+            if err.code is ErrorCode.UNAUTHORIZED
+            else messages.tr(lang, "action_expired", messages.ACTION_EXPIRED)
+        )
         return FollowUpOutcome(error_text=text, alert=err.code is ErrorCode.UNAUTHORIZED)
 
     if caption:
         if job.platform is not Platform.X or job.audio_only or job.caption_only or not job.delivered_count:
-            return FollowUpOutcome(error_text=messages.ACTION_NOT_ALLOWED, alert=True)
+            return FollowUpOutcome(
+                error_text=messages.tr(lang, "action_not_allowed", messages.ACTION_NOT_ALLOWED), alert=True
+            )
     elif original:
         if job.state not in _ORIGINAL_ELIGIBLE:
             return FollowUpOutcome(error_text=messages.NOT_RETRYABLE, alert=True)
         if job.delivery_mode is not DeliveryMode.MEDIA or job.caption_only or job.audio_only:
-            return FollowUpOutcome(error_text=messages.ACTION_NOT_ALLOWED, alert=True)
+            return FollowUpOutcome(
+                error_text=messages.tr(lang, "action_not_allowed", messages.ACTION_NOT_ALLOWED), alert=True
+            )
         if not await ctx.db.original_button_enabled(job.owner_id, job.platform):
             return FollowUpOutcome(error_text=messages.original_button_disabled(job.platform), alert=True)
     elif not retry_allowed(job):
@@ -203,9 +267,9 @@ async def trigger_follow_up(
     try:
         validated = validate_url(job.original_url, extra_hosts=ctx.extra_hosts)  # never trust stored data blindly
     except BotError:
-        return FollowUpOutcome(error_text=messages.ACTION_EXPIRED)
+        return FollowUpOutcome(error_text=messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
     if caption and (validated.platform is not Platform.X or validated.post_id is None):
-        return FollowUpOutcome(error_text=messages.ACTION_EXPIRED)
+        return FollowUpOutcome(error_text=messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
 
     if not is_admin:
         allowed, retry_after = ctx.rate_limiter.check(user_id)
@@ -238,9 +302,10 @@ async def _follow_up(
     original: bool,
     caption: bool = False,
     is_admin: bool = False,
+    lang: str | None = None,
 ) -> None:
     if cq.message is None:
-        await _answer(cq, messages.ACTION_EXPIRED)
+        await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
         return
     outcome = await trigger_follow_up(
         ctx,
@@ -251,28 +316,37 @@ async def _follow_up(
         original=original,
         caption=caption,
         is_admin=is_admin,
+        lang=lang,
     )
     if outcome.error_text is not None or outcome.result is None:
-        await _answer(cq, outcome.error_text or messages.ACTION_EXPIRED, alert=outcome.alert)
+        await _answer(
+            cq, outcome.error_text or messages.tr(lang, "action_expired", messages.ACTION_EXPIRED), alert=outcome.alert
+        )
         return
     result = outcome.result
     if result.status is SubmitStatus.ACCEPTED and result.handle is not None:
         if caption:
-            await _answer(cq, "Caption queued." if result.waiting else messages.FETCHING_CAPTION)
+            await _answer(
+                cq,
+                "Caption queued."
+                if result.waiting
+                else messages.tr(lang, "fetching_caption", messages.FETCHING_CAPTION),
+            )
         else:
             await _answer(cq, "Fetching original files..." if original else "Retrying...")
             await ctx.notifier.ack(result.handle.job)
     elif result.status is SubmitStatus.DUPLICATE:
         await _answer(cq)
     elif result.status is SubmitStatus.USER_BUSY:
-        await _answer(cq, messages.ALREADY_RUNNING, alert=True)
+        await _answer(cq, messages.tr(lang, "already_running", messages.ALREADY_RUNNING), alert=True)
     else:
-        await _answer(cq, messages.QUEUE_FULL, alert=True)
+        await _answer(cq, messages.tr(lang, "queue_full", messages.QUEUE_FULL), alert=True)
 
 
 def create_router() -> Router:
     r = Router(name="callbacks")
     r.callback_query.register(on_settings, F.data.startswith(SETTINGS_PREFIX))
+    r.callback_query.register(on_language, F.data.startswith(LANG_PREFIX))
     r.callback_query.register(on_original, F.data.startswith(ORIGINAL_PREFIX))
     r.callback_query.register(on_retry, F.data.startswith(RETRY_PREFIX))
     r.callback_query.register(on_caption, F.data.startswith(CAPTION_PREFIX))

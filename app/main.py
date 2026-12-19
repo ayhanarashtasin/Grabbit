@@ -59,6 +59,7 @@ BOT_COMMANDS = [
     BotCommand(command="start", description="How to use the bot"),
     BotCommand(command="audio", description="Extract audio as MP3 from a video link"),
     BotCommand(command="settings", description="Video, photo, and view settings"),
+    BotCommand(command="language", description="Choose bot language"),
     BotCommand(command="maxcap", description="Set max video size (e.g. /maxcap 5MB)"),
     BotCommand(command="cancel", description="Stop the current download"),
     BotCommand(command="help", description="Supported links & commands"),

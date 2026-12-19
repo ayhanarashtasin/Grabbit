@@ -364,7 +364,7 @@ async def test_handlers_settings_hierarchy_audio_queueing_and_admin() -> None:
 
     # /start & /help send exact plain text.
     m = _DummyMessage(user_id=500)
-    await handlers.cmd_start(m)  # type: ignore[arg-type]
+    await handlers.cmd_start(m, lang="en")  # type: ignore[arg-type]
     assert m.answers[-1][0] == messages.START_TEXT
     await handlers.cmd_help(m)  # type: ignore[arg-type]
     assert m.answers[-1][0] == messages.HELP_TEXT
@@ -373,7 +373,7 @@ async def test_handlers_settings_hierarchy_audio_queueing_and_admin() -> None:
     await handlers.cmd_settings(m, ctx, owner_id=500)  # type: ignore[arg-type]
     assert m.answers[-1][0] == messages.SETTINGS_TEXT
     root_kb = m.answers[-1][1]
-    assert len(root_kb.inline_keyboard) == 3
+    assert len(root_kb.inline_keyboard) == 4
 
     cq_sec = _DummyCallback(user_id=500, data="set:section:view", message=m)
     await callbacks.on_settings(cq_sec, ctx, owner_id=500)  # type: ignore[arg-type]
@@ -931,7 +931,7 @@ async def test_postgres_migrations_and_sql_contracts() -> None:
     db = Database("postgresql://grabbit:pw@127.0.0.1/grabbit", clock=lambda: now, monotonic=lambda: mono[0], pool=pool)
 
     applied = await db.migrate()
-    assert applied == ["001_initial.sql", "002_tiktok_bot_parity.sql"]
+    assert applied == ["001_initial.sql", "002_tiktok_bot_parity.sql", "003_user_language.sql"]
     assert await db.is_user_banned(999) is True
     assert await db.check_writable() is True
 
@@ -1277,3 +1277,93 @@ async def test_group_auto_download_auth_and_silent_filtering() -> None:
     assert exc_info.value.code is ErrorCode.INVALID_URL
     await handlers.on_other(dm)  # type: ignore[arg-type]
     assert dm.answers[-1][0] == messages.UNSUPPORTED_MESSAGE_TYPE
+
+
+async def test_language_picker_persistence_and_localization() -> None:
+    from app.bot import i18n
+
+    # All 30 screenshot languages exist, form 15x2 rows, have valid callback payloads, and define every key.
+    assert len(i18n.LANGUAGES) == 30
+    assert {code for code, _ in i18n.LANGUAGES} == set(i18n.LOCALES)
+    kb = keyboards.language_keyboard(source="start", back=False)
+    assert len(kb.inline_keyboard) == 15
+    assert all(len(row) == 2 for row in kb.inline_keyboard)
+    assert all(len(btn.callback_data.encode("utf-8")) <= 64 for row in kb.inline_keyboard for btn in row)
+
+    kb_back = keyboards.language_keyboard(source="set", back=True, lang="ru")
+    assert len(kb_back.inline_keyboard) == 16
+    assert kb_back.inline_keyboard[-1][0].text == "← Назад"
+    assert kb_back.inline_keyboard[-1][0].callback_data == "set:menu"
+
+    db = MemoryDatabase()
+    settings = Settings(_env_file=None)
+    bot = FakeBot()
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    queue = JobQueue(db, max_queue_size=10, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, db=db, queue=queue, notifier=notifier)  # type: ignore[arg-type]
+
+    # First-time DM /start shows 🌐 Choose language without Back button.
+    first_dm = _DummyMessage(user_id=321, message_id=1, text="/start")
+    await handlers.cmd_start(first_dm, lang=None)  # type: ignore[arg-type]
+    assert first_dm.answers[-1][0] == "🌐 Choose language"
+    assert len(first_dm.answers[-1][1].inline_keyboard) == 15
+
+    # Group /start never dumps the 15-row picker; it responds with start text directly.
+    grp_start = _DummyMessage(user_id=321, message_id=2, text="/start")
+    grp_start.chat = SimpleNamespace(id=-100888, type="supergroup")
+    await handlers.cmd_start(grp_start, lang=None)  # type: ignore[arg-type]
+    assert grp_start.answers[-1][0] == messages.START_TEXT
+    assert grp_start.answers[-1][1] is None
+
+    # Selecting Russian saves preference and edits the onboarding message into Russian start text.
+    cq = _DummyCallback(user_id=321, data="lang:ru:start", message=first_dm, cq_id="lang1")
+    await callbacks.on_language(cq, ctx, owner_id=321)  # type: ignore[arg-type]
+    assert await db.get_language(321) == "ru"
+    assert cq.answered[-1] == ("Сохранено.", False)
+    assert first_dm.edits[-1] == (i18n.t("ru", "start"), None)
+
+    # Returning /start goes straight to the localized welcome.
+    ret_dm = _DummyMessage(user_id=321, message_id=3, text="/start")
+    await handlers.cmd_start(ret_dm, lang="ru")  # type: ignore[arg-type]
+    assert ret_dm.answers[-1][0] == i18n.t("ru", "start")
+
+    # /settings -> section:language -> Back returns to localized settings.
+    cq_lang_menu = _DummyCallback(user_id=321, data="set:section:language", message=ret_dm, cq_id="lang2")
+    await callbacks.on_settings(cq_lang_menu, ctx, owner_id=321, lang="ru")  # type: ignore[arg-type]
+    assert ret_dm.edits[-1][0] == "🌐 Выберите язык"
+    assert len(ret_dm.edits[-1][1].inline_keyboard) == 16
+
+    cq_pick = _DummyCallback(user_id=321, data="lang:es:set", message=ret_dm, cq_id="lang3")
+    await callbacks.on_language(cq_pick, ctx, owner_id=321)  # type: ignore[arg-type]
+    assert await db.get_language(321) == "es"
+    assert ret_dm.edits[-1][0] == i18n.t("es", "settings_text")
+
+    # AuthMiddleware injects the saved language; invalid callback codes are rejected safely.
+    mw = auth.AuthMiddleware([], admin_user_ids=[1], private_only=False, public_access=True, db=db)  # type: ignore[arg-type]
+
+    async def _nxt(event: Any, data: dict[str, Any]) -> str | None:
+        return data["lang"]
+
+    assert await mw(_nxt, SimpleNamespace(message=_DummyMessage(user_id=321), callback_query=None), {}) == "es"  # type: ignore[arg-type]
+    cq_bad = _DummyCallback(user_id=321, data="lang:xx:start", message=ret_dm, cq_id="lang4")
+    await callbacks.on_language(cq_bad, ctx, owner_id=321)  # type: ignore[arg-type]
+    assert await db.get_language(321) == "es"
+
+    # Notifier and error_text localize status and common errors cleanly.
+    assert messages.localize_status(messages.FETCHING, "es") == i18n.t("es", "fetching")
+    assert messages.localize_status(f"Processing 1 of 3: {messages.FETCHING}", "es") == (
+        f"Processing 1 of 3: {i18n.t('es', 'fetching')}"
+    )
+    assert messages.error_text(BotError(ErrorCode.ACCESS_RESTRICTED), lang="es") == i18n.t("es", "err_access_restricted")
+    job = db.new_job_record(
+        job_id="d" * 32,
+        owner_id=321,
+        chat_id=321,
+        origin_message_id=9,
+        original_url="https://x.com/u/status/123",
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    await notifier.ack(job)
+    assert bot.sent_messages[-1]["text"] == i18n.t("es", "fetching")

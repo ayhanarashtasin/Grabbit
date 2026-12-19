@@ -62,6 +62,7 @@ class MemoryDatabase:
         self.post_views: dict[int, PostView] = {}
         self.video_caps: dict[int, int] = {}
         self.orig_buttons: dict[tuple[int, str], bool] = {}
+        self.languages: dict[int, str] = {}
         self.users: dict[int, dict[str, Any]] = {}
 
     async def connect(self) -> None:
@@ -327,6 +328,12 @@ class MemoryDatabase:
 
     async def delete_post_screenshot(self, platform: Platform, post_id: str) -> None:
         self.screenshots.pop((platform.value, post_id), None)
+
+    async def get_language(self, owner_id: int) -> str | None:
+        return self.languages.get(owner_id)
+
+    async def set_language(self, owner_id: int, language: str) -> None:
+        self.languages[owner_id] = language
 
     async def inline_photos_enabled(self, owner_id: int) -> bool:
         return self.inline_photos.get(owner_id, True)

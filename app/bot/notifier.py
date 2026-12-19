@@ -52,11 +52,18 @@ class TelegramNotifier:
     def _state(self, job_id: str) -> _Status:
         return self._states.setdefault(job_id, _Status())
 
+    async def _lang(self, owner_id: int) -> str | None:
+        try:
+            return await self._db.get_language(owner_id)
+        except Exception:
+            return None
+
     # ------------------------------------------------------------------ Notifier port
     async def ack(self, job: JobRecord) -> None:
         await self.status(job, messages.fetching_text(job))
 
     async def status(self, job: JobRecord, text: str) -> None:
+        text = messages.localize_status(text, await self._lang(job.owner_id))
         st = self._state(job.id)
         async with st.lock:  # ack() and the runner's first update can race: serialise per job
             if st.message_id is not None and st.last_text == text:
@@ -75,11 +82,12 @@ class TelegramNotifier:
                 log_event(log, logging.DEBUG, "status update failed", job_id=job.id, error_type=type(exc).__name__)
 
     async def finish(self, job: JobRecord, report: FinalReport) -> None:
+        lang = await self._lang(job.owner_id)
         st = self._state(job.id)
-        text = messages.final_text(report)
+        text = messages.final_text(report, lang=lang)
         if text is not None and report.batch is not None:
             text = f"Link {report.batch.number} of {report.batch.total}: {text}"
-        keyboard = retry_keyboard(job.id) if report.retry_offered else None
+        keyboard = retry_keyboard(job.id, lang=lang) if report.retry_offered else None
         async with st.lock:
             try:
                 if text is None:

@@ -120,6 +120,7 @@ class _UserPrefs:
     inline_photos: bool = True
     post_view: PostView = PostView.DETAIL
     orig_buttons: dict[str, bool] = field(default_factory=dict)
+    language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -854,7 +855,8 @@ class Database:
                 "  (SELECT delivery_mode FROM preferences WHERE owner_id = $1) AS delivery_mode, "
                 "  (SELECT max_bytes FROM video_cap_preferences WHERE owner_id = $1) AS video_cap, "
                 "  (SELECT photo_sd FROM photo_quality_preferences WHERE owner_id = $1) AS photo_sd, "
-                "  (SELECT post_view FROM post_view_preferences WHERE owner_id = $1) AS post_view",
+                "  (SELECT post_view FROM post_view_preferences WHERE owner_id = $1) AS post_view, "
+                "  (SELECT language FROM language_preferences WHERE owner_id = $1) AS language",
                 owner_id,
             )
             btn_rows = await conn.fetch(
@@ -866,12 +868,14 @@ class Database:
             raw_cap = row["video_cap"]
             raw_sd = row["photo_sd"]
             raw_view = row["post_view"]
+            raw_lang = row["language"]
             prefs = _UserPrefs(
                 delivery_mode=DeliveryMode(raw_mode) if raw_mode is not None else None,
                 video_cap=int(raw_cap) if raw_cap is not None else None,
                 inline_photos=True if raw_sd is None else bool(raw_sd),
                 post_view=PostView(raw_view) if raw_view is not None else PostView.DETAIL,
                 orig_buttons={str(r["platform"]): bool(r["enabled"]) for r in btn_rows},
+                language=str(raw_lang) if raw_lang is not None else None,
             )
         else:
             prefs = _UserPrefs(orig_buttons={str(r["platform"]): bool(r["enabled"]) for r in btn_rows})
@@ -880,6 +884,21 @@ class Database:
         while len(self._prefs_mem) > PREF_CACHE_LIMIT:
             self._prefs_mem.popitem(last=False)
         return prefs
+
+    async def get_language(self, owner_id: int) -> str | None:
+        return (await self._load_prefs(owner_id)).language
+
+    async def set_language(self, owner_id: int, language: str) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO language_preferences (owner_id, language) VALUES ($1, $2) "
+                "ON CONFLICT (owner_id) DO UPDATE SET language = EXCLUDED.language",
+                owner_id,
+                language,
+            )
+        if owner_id in self._prefs_mem:
+            self._prefs_mem[owner_id].language = language
 
     async def get_post_view(self, owner_id: int) -> PostView:
         return (await self._load_prefs(owner_id)).post_view

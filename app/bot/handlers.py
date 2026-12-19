@@ -18,7 +18,7 @@ from aiogram.types import Message
 from app.bot import messages
 from app.bot.callbacks import trigger_follow_up
 from app.bot.context import AppContext
-from app.bot.keyboards import ORIG_CMD_PREFIX, parse_job_callback, settings_keyboard
+from app.bot.keyboards import ORIG_CMD_PREFIX, language_keyboard, parse_job_callback, settings_keyboard
 from app.bot.messages import FinalReport
 from app.core.contracts import DeliveryMode, JobState, Platform
 from app.core.errors import BotError, ErrorCode
@@ -40,19 +40,32 @@ def _message_urls(message: Message) -> list[str]:
     return find_urls(text, text_links=((e.offset, e.url) for e in entities if e.type == "text_link" and e.url))
 
 
-async def cmd_start(message: Message) -> None:
-    await message.answer(messages.START_TEXT)
+async def cmd_start(message: Message, lang: str | None = None) -> None:
+    if lang is None and not _is_group(message):
+        await message.answer(
+            messages.choose_language_text(None), reply_markup=language_keyboard(source="start", back=False)
+        )
+        return
+    await message.answer(messages.start_text(lang))
+
+
+async def cmd_language(message: Message, lang: str | None = None) -> None:
+    await message.answer(
+        messages.choose_language_text(lang), reply_markup=language_keyboard(source="pick", back=False, lang=lang)
+    )
 
 
 async def cmd_help(message: Message) -> None:
     await message.answer(messages.HELP_TEXT)
 
 
-async def cmd_settings(message: Message, ctx: AppContext, owner_id: int) -> None:
+async def cmd_settings(message: Message, ctx: AppContext, owner_id: int, lang: str | None = None) -> None:
     mode = await ctx.db.get_delivery_mode(owner_id, ctx.settings.default_delivery_mode)
     inline_photos = await ctx.db.inline_photos_enabled(owner_id)
     view = await ctx.db.get_post_view(owner_id)
-    await message.answer(messages.SETTINGS_TEXT, reply_markup=settings_keyboard(mode, inline_photos, view))
+    await message.answer(
+        messages.settings_text(lang), reply_markup=settings_keyboard(mode, inline_photos, view, lang=lang)
+    )
 
 
 async def cmd_original_button(message: Message, command: CommandObject, ctx: AppContext, owner_id: int) -> None:
@@ -83,10 +96,12 @@ async def cmd_maxcap(message: Message, command: CommandObject, ctx: AppContext, 
     await message.answer(messages.video_cap_text(max_bytes))
 
 
-async def cmd_audio(message: Message, ctx: AppContext, owner_id: int, is_admin: bool = False) -> None:
+async def cmd_audio(
+    message: Message, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
     urls = _message_urls(message)
     if len(urls) != 1:
-        await message.answer(messages.AUDIO_USAGE)
+        await message.answer(messages.tr(lang, "audio_usage", messages.AUDIO_USAGE))
         return
     if not is_admin:
         allowed, retry_after = ctx.rate_limiter.check(owner_id)
@@ -94,13 +109,13 @@ async def cmd_audio(message: Message, ctx: AppContext, owner_id: int, is_admin: 
             await message.reply(messages.rate_limited_text(retry_after))
             log_event(log, logging.INFO, "user rate limited", user_id=owner_id, retry_after=retry_after)
             return
-    await _submit_link(message, ctx, owner_id, urls[0], audio_only=True)
+    await _submit_link(message, ctx, owner_id, urls[0], audio_only=True, lang=lang)
 
 
-async def cmd_cancel(message: Message, ctx: AppContext, owner_id: int) -> None:
+async def cmd_cancel(message: Message, ctx: AppContext, owner_id: int, lang: str | None = None) -> None:
     result = await ctx.queue.cancel_for_owner(owner_id)
     if result.kind is CancelKind.NOTHING or result.handle is None:
-        await message.answer(messages.NOTHING_TO_CANCEL)
+        await message.answer(messages.tr(lang, "nothing_to_cancel", messages.NOTHING_TO_CANCEL))
     elif result.handle.batch is not None:
         if result.queued_cancelled:
             await message.answer(messages.batch_cancelled(queued=result.queued_cancelled))
@@ -110,7 +125,9 @@ async def cmd_cancel(message: Message, ctx: AppContext, owner_id: int) -> None:
     # The runner updates the existing status when a running download finishes cancelling.
 
 
-async def cmd_original(message: Message, ctx: AppContext, owner_id: int, is_admin: bool = False) -> None:
+async def cmd_original(
+    message: Message, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
     raw = (message.text or "").strip().split(maxsplit=1)[0]
     job_id = parse_job_callback(raw.split("@", 1)[0], ORIG_CMD_PREFIX)
     outcome = await trigger_follow_up(
@@ -121,9 +138,10 @@ async def cmd_original(message: Message, ctx: AppContext, owner_id: int, is_admi
         request_key=f"cmd:{message.message_id}",
         original=True,
         is_admin=is_admin,
+        lang=lang,
     )
     if outcome.error_text is not None or outcome.result is None:
-        await message.answer(outcome.error_text or messages.ACTION_EXPIRED)
+        await message.answer(outcome.error_text or messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
         return
     res = outcome.result
     if res.status is SubmitStatus.ACCEPTED and res.handle is not None:
@@ -131,9 +149,9 @@ async def cmd_original(message: Message, ctx: AppContext, owner_id: int, is_admi
     elif res.status is SubmitStatus.DUPLICATE:
         log_event(log, logging.INFO, "duplicate telegram event ignored", message_id=message.message_id)
     elif res.status is SubmitStatus.USER_BUSY:
-        await message.answer(messages.ALREADY_RUNNING)
+        await message.answer(messages.tr(lang, "already_running", messages.ALREADY_RUNNING))
     else:
-        await message.answer(messages.QUEUE_FULL)
+        await message.answer(messages.tr(lang, "queue_full", messages.QUEUE_FULL))
 
 
 # ------------------------------------------------------------------ admin commands
@@ -172,7 +190,9 @@ async def cmd_ban(message: Message, command: CommandObject, ctx: AppContext, is_
 
 
 # ------------------------------------------------------------------ URL handling
-async def on_text(message: Message, ctx: AppContext, owner_id: int, is_admin: bool = False) -> None:
+async def on_text(
+    message: Message, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
     urls = _message_urls(message)
     is_group = _is_group(message)
     if not urls:
@@ -199,9 +219,11 @@ async def on_text(message: Message, ctx: AppContext, owner_id: int, is_admin: bo
             log_event(log, logging.INFO, "user rate limited", user_id=owner_id, retry_after=retry_after)
             return
     if len(urls) > 1:
-        await _submit_batch(message, ctx, owner_id, urls, prevalidated=validated_urls)
+        await _submit_batch(message, ctx, owner_id, urls, prevalidated=validated_urls, lang=lang)
         return
-    await _submit_link(message, ctx, owner_id, urls[0], validated=validated_urls[0] if validated_urls else None)
+    await _submit_link(
+        message, ctx, owner_id, urls[0], validated=validated_urls[0] if validated_urls else None, lang=lang
+    )
 
 
 async def _submit_link(
@@ -212,6 +234,7 @@ async def _submit_link(
     *,
     audio_only: bool = False,
     validated: ValidatedUrl | None = None,
+    lang: str | None = None,
 ) -> None:
     validated = validated or validate_url(url, extra_hosts=ctx.extra_hosts)
     mode = (
@@ -246,9 +269,9 @@ async def _submit_link(
     elif result.status is SubmitStatus.DUPLICATE:
         log_event(log, logging.INFO, "duplicate telegram event ignored", message_id=message.message_id)
     elif result.status is SubmitStatus.USER_BUSY:
-        await message.reply(messages.ALREADY_RUNNING)
+        await message.reply(messages.tr(lang, "already_running", messages.ALREADY_RUNNING))
     elif result.status is SubmitStatus.QUEUE_FULL:
-        await message.reply(messages.QUEUE_FULL)
+        await message.reply(messages.tr(lang, "queue_full", messages.QUEUE_FULL))
 
 
 async def _submit_batch(
@@ -258,6 +281,7 @@ async def _submit_batch(
     urls: list[str],
     *,
     prevalidated: list[ValidatedUrl] | None = None,
+    lang: str | None = None,
 ) -> None:
     total = len(urls)
     if total > MAX_BATCH_LINKS:
@@ -294,22 +318,23 @@ async def _submit_batch(
         log_event(log, logging.INFO, "link batch accepted", queued=len(links), skipped=len(skipped), mode=mode.value)
         await message.reply(messages.batch_receipt(queued=len(links), total=total, skipped=skipped))
     elif result.status is SubmitStatus.USER_BUSY:
-        await message.reply(messages.ALREADY_RUNNING)
+        await message.reply(messages.tr(lang, "already_running", messages.ALREADY_RUNNING))
     elif result.status is SubmitStatus.QUEUE_FULL:
-        await message.reply(messages.QUEUE_FULL)
+        await message.reply(messages.tr(lang, "queue_full", messages.QUEUE_FULL))
 
 
-async def on_other(message: Message) -> None:
+async def on_other(message: Message, lang: str | None = None) -> None:
     """Photos, stickers, voice notes, ... : silent in groups, polite reminder in private chats."""
     if _is_group(message):
         return
-    await message.answer(messages.UNSUPPORTED_MESSAGE_TYPE)
+    await message.answer(messages.tr(lang, "unsupported_type", messages.UNSUPPORTED_MESSAGE_TYPE))
 
 
 def create_router() -> Router:
     """A fresh router per dispatcher (an aiogram Router can only be attached once)."""
     r = Router(name="user-messages")
     r.message.register(cmd_start, CommandStart())
+    r.message.register(cmd_language, Command("language", "lang", ignore_case=True))
     r.message.register(cmd_help, Command("help"))
     r.message.register(cmd_settings, Command("settings"))
     r.message.register(cmd_audio, Command("audio", ignore_case=True))

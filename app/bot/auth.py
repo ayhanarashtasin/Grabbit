@@ -93,6 +93,7 @@ class AuthMiddleware(BaseMiddleware):
             return None
 
         is_admin = actor.user_id in self._admins
+        lang: str | None = None
         if self._db is not None:
             try:
                 if not is_admin and await self._db.is_user_banned(actor.user_id):
@@ -100,9 +101,11 @@ class AuthMiddleware(BaseMiddleware):
                 banned = await self._db.touch_user(actor.user_id, actor.username)
                 if banned and not is_admin:
                     return None
+                lang = await self._db.get_language(actor.user_id)
             except Exception as exc:
                 log_event(log, logging.WARNING, "user tracking/ban check failed", error_type=type(exc).__name__)
 
         data["owner_id"] = actor.user_id
         data["is_admin"] = is_admin
+        data["lang"] = lang
         return await handler(event, data)

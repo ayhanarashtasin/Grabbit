@@ -34,10 +34,11 @@ class ErrorBoundaryMiddleware(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         bot: Bot | None = data.get("bot")
+        lang: str | None = data.get("lang")
         try:
             return await handler(event, data)
         except BotError as err:
-            await self._reply(bot, event, messages.error_text(err))
+            await self._reply(bot, event, messages.error_text(err, lang=lang))
             log_event(log, logging.INFO, "request rejected", code=err.code.value, reason=err.reason)
         except TelegramAPIError as exc:
             log_event(
@@ -47,7 +48,7 @@ class ErrorBoundaryMiddleware(BaseMiddleware):
             log_event(
                 log, logging.ERROR, "unhandled error in handler", error_type=type(exc).__name__, error=redact(exc)
             )
-            await self._reply(bot, event, messages.INTERNAL_ERROR)
+            await self._reply(bot, event, messages.tr(lang, "internal_error", messages.INTERNAL_ERROR))
         return None
 
     @staticmethod
