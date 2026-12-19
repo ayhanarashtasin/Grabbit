@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     admin_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     public_access: bool = True
-    private_chat_only: bool = True
+    private_chat_only: bool = False
 
     # --- PostgreSQL ------------------------------------------------------------------
     database_url: SecretStr = SecretStr("postgresql://grabbit:replace_me@127.0.0.1:5432/grabbit")
@@ -254,8 +254,6 @@ class Settings(BaseSettings):
 
         if prod and not self.public_access and not self.allowed_user_ids:
             problems.append("Production requires at least one numeric ALLOWED_USER_IDS entry or PUBLIC_ACCESS=true")
-        if (prod or self.public_access) and not self.private_chat_only:
-            problems.append("PRIVATE_CHAT_ONLY must be true in production and whenever public access is enabled")
 
         if self.hosted_photo_max_bytes > TELEGRAM_HOSTED_PHOTO_CEILING:
             problems.append("HOSTED_PHOTO_MAX_BYTES exceeds Telegram's 10 MB photo limit")

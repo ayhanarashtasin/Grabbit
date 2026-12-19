@@ -139,7 +139,7 @@ if [ "$FRESH_ENV" -eq 1 ]; then
 fi
 set_env_kv APP_ENV production "$ENV_MODE"
 set_env_kv PUBLIC_ACCESS true "$ENV_MODE"
-set_env_kv PRIVATE_CHAT_ONLY true "$ENV_MODE"
+set_env_kv PRIVATE_CHAT_ONLY false "$ENV_MODE"
 set_env_kv WORKER_MODE inprocess "$ENV_MODE"
 set_env_kv MAX_CONCURRENT_JOBS 16 "$ENV_MODE"
 set_env_kv MAX_QUEUE_SIZE 500 "$ENV_MODE"

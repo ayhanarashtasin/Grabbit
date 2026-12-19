@@ -819,6 +819,7 @@ async def test_end_to_end_video_details_cache_audio_and_x_caption(tmp_path: Path
     assert len(bot.sent_audios) == 1
     assert bot.sent_audios[0]["title"] == "Video audio"
     assert bot.sent_audios[0]["caption"] == f"Original link: {v_ig.original_url}"
+    assert bot.sent_audios[0]["reply_parameters"].message_id == 102
 
     # C) X caption_only job captures screenshot, caches file_id, and reuses it on a 2nd request.
     captures = 0
@@ -1181,3 +1182,98 @@ async def test_scale_hardening_queue_caps_single_flight_cooldown_dns_and_fast_ap
     await pg_db.set_post_view(777, PostView.SIMPLE)
     assert await pg_db.get_post_view(777) is PostView.SIMPLE
     assert acquires[0] == 2  # Write-through updated cache immediately!
+
+
+async def test_group_auto_download_auth_and_silent_filtering() -> None:
+    s = Settings(
+        _env_file=None,
+        app_env="production",
+        bot_token="123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567",
+        database_url="postgresql://grabbit:super_secret_pw@127.0.0.1:5432/grabbit",
+        public_access=True,
+    )
+    assert s.private_chat_only is False
+    s.validate_for_startup()
+
+    db = MemoryDatabase()
+    await db.set_user_banned(999, True)
+
+    def _upd(user_id: int, chat_id: int, chat_type: str, *, is_bot: bool = False) -> Any:
+        m = _DummyMessage(user_id=user_id, message_id=1, text="hi")
+        m.chat = SimpleNamespace(id=chat_id, type=chat_type)
+        m.from_user = SimpleNamespace(id=user_id, is_bot=is_bot, username="u")
+        return SimpleNamespace(message=m, callback_query=None)
+
+    async def _nxt(event: Any, data: dict[str, Any]) -> str:
+        return f"{data['owner_id']}:{event.message.chat.id}"
+
+    mw_open = auth.AuthMiddleware([], admin_user_ids=[1], private_only=False, public_access=True, db=db)  # type: ignore[arg-type]
+    assert await mw_open(_nxt, _upd(42, 42, "private"), {}) == "42:42"
+    assert await mw_open(_nxt, _upd(42, -1001, "group"), {}) == "42:-1001"
+    assert await mw_open(_nxt, _upd(42, -100200300, "supergroup"), {}) == "42:-100200300"
+    assert await mw_open(_nxt, _upd(42, -100999, "channel"), {}) is None
+    assert await mw_open(_nxt, _upd(42, -1001, "group", is_bot=True), {}) is None
+    assert await mw_open(_nxt, _upd(999, -1001, "group"), {}) is None
+
+    mw_dm = auth.AuthMiddleware([], admin_user_ids=[1], private_only=True, public_access=True, db=db)  # type: ignore[arg-type]
+    assert await mw_dm(_nxt, _upd(42, -1001, "group"), {}) is None
+    assert await mw_dm(_nxt, _upd(42, 42, "private"), {}) == "42:42"
+
+    # Handlers stay silent on normal group chat, non-video links, unsupported paths, and non-text media.
+    bot = FakeBot()
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    queue = JobQueue(db, max_queue_size=10, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    rl = RateLimiter(per_minute=2, per_day=10)
+    ctx = AppContext(settings=s, db=db, queue=queue, notifier=notifier, rate_limiter=rl)  # type: ignore[arg-type]
+
+    def _grp(msg_id: int, text: str, chat_type: str = "supergroup") -> _DummyMessage:
+        m = _DummyMessage(user_id=50, message_id=msg_id, text=text)
+        m.chat = SimpleNamespace(id=-100555, type=chat_type)
+        return m
+
+    for idx, noise in enumerate(
+        ("hey everyone", "https://example.com", "https://www.instagram.com/someprofile/"),
+        start=1,
+    ):
+        msg = _grp(idx, noise)
+        await handlers.on_text(msg, ctx, owner_id=50)  # type: ignore[arg-type]
+        assert msg.answers == []
+    media_msg = _grp(4, "")
+    await handlers.on_other(media_msg)  # type: ignore[arg-type]
+    assert media_msg.answers == []
+    assert queue.waiting_count == 0
+    assert bot.sent_messages == []
+
+    # Mixed message with an unrelated URL + 1 supported TikTok link downloads only the TikTok link (cost=1).
+    tt_url = "https://www.tiktok.com/@u/video/7123456789"
+    mixed = _grp(5, f"read https://example.com and watch {tt_url}", chat_type="group")
+    await handlers.on_text(mixed, ctx, owner_id=50)  # type: ignore[arg-type]
+    assert queue.waiting_count == 1
+    assert mixed.answers == []
+    job = next(iter(db.jobs.values()))
+    assert job.chat_id == -100555
+    assert job.owner_id == 50
+    assert job.origin_message_id == 5
+    assert job.original_url == tt_url
+    assert bot.sent_messages[-1]["chat_id"] == -100555
+    assert bot.sent_messages[-1]["reply_parameters"].message_id == 5
+
+    # Confirm noise messages charged 0 rate-limit tokens and mixed charged only 1.
+    assert rl.check(50)[0] is True
+    assert rl.check(50)[0] is False
+
+    # Two valid links in one group message skip the unrelated URL and queue as a 2-link batch.
+    rl_batch = RateLimiter(per_minute=6, per_day=10)
+    ctx_batch = AppContext(settings=s, db=db, queue=queue, notifier=notifier, rate_limiter=rl_batch)  # type: ignore[arg-type]
+    multi = _grp(6, "https://x.com/u/status/111111 https://example.com https://x.com/u/status/222222")
+    await handlers.on_text(multi, ctx_batch, owner_id=51)  # type: ignore[arg-type]
+    assert queue.waiting_count == 3
+    assert "Queued 2 links." in multi.answers[-1][0]
+
+    # Private chat behavior stays unchanged.
+    dm = _DummyMessage(user_id=50, message_id=7, text="hey")
+    with pytest.raises(BotError) as exc_info:
+        await handlers.on_text(dm, ctx, owner_id=50)  # type: ignore[arg-type]
+    assert exc_info.value.code is ErrorCode.INVALID_URL
+    await handlers.on_other(dm)  # type: ignore[arg-type]
+    assert dm.answers[-1][0] == messages.UNSUPPORTED_MESSAGE_TYPE

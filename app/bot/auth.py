@@ -59,7 +59,7 @@ class AuthMiddleware(BaseMiddleware):
         self._allowed = frozenset(allowed_user_ids)
         self._admins = frozenset(admin_user_ids) | (self._allowed if not admin_user_ids else frozenset())
         self._public_access = public_access
-        self._private_only = private_only or public_access
+        self._private_only = private_only
         self._db = db
         self._warned: set[int] = set()
 
@@ -70,7 +70,7 @@ class AuthMiddleware(BaseMiddleware):
             return False
         if self._private_only:
             return actor.chat_type == "private" and actor.chat_id == actor.user_id
-        return True
+        return actor.chat_type in {"private", "group", "supergroup"}
 
     async def __call__(
         self,

@@ -303,7 +303,7 @@ async def run(
 ) -> None:
     """Wire everything together and poll until stopped."""
     if settings.public_access:
-        log_event(log, logging.INFO, "public access enabled for private chats")
+        log_event(log, logging.INFO, "public access enabled", private_chat_only=settings.private_chat_only)
     elif not settings.allowed_user_ids:
         log_event(log, logging.WARNING, "ALLOWED_USER_IDS is empty: every request will be rejected")
     if settings.worker_mode == "inprocess":

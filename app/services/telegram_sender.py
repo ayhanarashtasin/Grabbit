@@ -827,6 +827,8 @@ class TelegramDeliverer:
             fd = self._ws.open_validated(workspace, soundtrack.local_path, expected_size=soundtrack.size_bytes)
             try:
 
+                reply = ReplyParameters(message_id=job.origin_message_id, allow_sending_without_reply=True)
+
                 async def send() -> Message:
                     return await self._bot.send_audio(
                         job.chat_id,
@@ -834,6 +836,7 @@ class TelegramDeliverer:
                         caption=caption,
                         title="Video audio" if requested else "TikTok soundtrack",
                         duration=round(soundtrack.duration_seconds),
+                        reply_parameters=reply,
                         request_timeout=timeout,
                     )
 
@@ -853,9 +856,14 @@ class TelegramDeliverer:
         """The separate source-link message under an album. The media is already delivered, so a failure
         here is logged and never changes the outcome."""
         keyboard = media_keyboard(job, original=with_button)
+        reply = ReplyParameters(message_id=job.origin_message_id, allow_sending_without_reply=True)
         try:
             msg = await self._bot.send_message(
-                job.chat_id, link_text, reply_markup=keyboard, request_timeout=self._s.upload_timeout_seconds
+                job.chat_id,
+                link_text,
+                reply_markup=keyboard,
+                reply_parameters=reply,
+                request_timeout=self._s.upload_timeout_seconds,
             )
             acc.message_ids.append(msg.message_id)
         except Exception as exc:
@@ -872,6 +880,7 @@ class TelegramDeliverer:
     async def _send_overflow_quote(self, job: JobRecord, description: str, acc: _Accumulator) -> None:
         """Keep creator text that exceeds the media caption limit available as an expandable quote."""
         # 2,000 Unicode code points fit in Telegram's 4,096-unit message limit even if all are emoji.
+        reply = ReplyParameters(message_id=job.origin_message_id, allow_sending_without_reply=True)
         try:
             for start in range(0, len(description), 2_000):
                 text = description[start : start + 2_000].strip()
@@ -879,6 +888,7 @@ class TelegramDeliverer:
                     continue
                 sent = await self._bot.send_message(
                     job.chat_id, text, entities=self._quote_entities((0, utf16_length(text))),
+                    reply_parameters=reply,
                     request_timeout=self._s.upload_timeout_seconds,
                 )  # fmt: skip
                 acc.message_ids.append(sent.message_id)

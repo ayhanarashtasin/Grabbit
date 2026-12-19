@@ -30,6 +30,10 @@ log = logging.getLogger(__name__)
 _CAP_MB = re.compile(r"([0-9]{1,4}(?:\.[0-9]{1,6})?)(?:\s*mb)?")
 
 
+def _is_group(message: Message) -> bool:
+    return message.chat.type in {"group", "supergroup"}
+
+
 def _message_urls(message: Message) -> list[str]:
     text = message.text or message.caption or ""
     entities = message.entities or message.caption_entities or []
@@ -170,8 +174,23 @@ async def cmd_ban(message: Message, command: CommandObject, ctx: AppContext, is_
 # ------------------------------------------------------------------ URL handling
 async def on_text(message: Message, ctx: AppContext, owner_id: int, is_admin: bool = False) -> None:
     urls = _message_urls(message)
+    is_group = _is_group(message)
     if not urls:
+        if is_group:
+            return
         raise BotError(ErrorCode.INVALID_URL, reason="no_url")
+    validated_urls: list[ValidatedUrl] | None = None
+    if is_group:
+        # Silently ignore non-video chat links so groups never get error spam or rate-limit charges.
+        validated_urls = []
+        for url in urls:
+            try:
+                validated_urls.append(validate_url(url, extra_hosts=ctx.extra_hosts))
+            except BotError:
+                continue
+        if not validated_urls:
+            return
+        urls = [v.original_url for v in validated_urls]
     if not is_admin:
         cost = 1 if len(urls) > MAX_BATCH_LINKS else len(urls)
         allowed, retry_after = ctx.rate_limiter.check(owner_id, cost=cost)
@@ -180,13 +199,21 @@ async def on_text(message: Message, ctx: AppContext, owner_id: int, is_admin: bo
             log_event(log, logging.INFO, "user rate limited", user_id=owner_id, retry_after=retry_after)
             return
     if len(urls) > 1:
-        await _submit_batch(message, ctx, owner_id, urls)
+        await _submit_batch(message, ctx, owner_id, urls, prevalidated=validated_urls)
         return
-    await _submit_link(message, ctx, owner_id, urls[0])
+    await _submit_link(message, ctx, owner_id, urls[0], validated=validated_urls[0] if validated_urls else None)
 
 
-async def _submit_link(message: Message, ctx: AppContext, owner_id: int, url: str, *, audio_only: bool = False) -> None:
-    validated = validate_url(url, extra_hosts=ctx.extra_hosts)
+async def _submit_link(
+    message: Message,
+    ctx: AppContext,
+    owner_id: int,
+    url: str,
+    *,
+    audio_only: bool = False,
+    validated: ValidatedUrl | None = None,
+) -> None:
+    validated = validated or validate_url(url, extra_hosts=ctx.extra_hosts)
     mode = (
         DeliveryMode.ORIGINAL
         if audio_only
@@ -219,12 +246,19 @@ async def _submit_link(message: Message, ctx: AppContext, owner_id: int, url: st
     elif result.status is SubmitStatus.DUPLICATE:
         log_event(log, logging.INFO, "duplicate telegram event ignored", message_id=message.message_id)
     elif result.status is SubmitStatus.USER_BUSY:
-        await message.answer(messages.ALREADY_RUNNING)
+        await message.reply(messages.ALREADY_RUNNING)
     elif result.status is SubmitStatus.QUEUE_FULL:
-        await message.answer(messages.QUEUE_FULL)
+        await message.reply(messages.QUEUE_FULL)
 
 
-async def _submit_batch(message: Message, ctx: AppContext, owner_id: int, urls: list[str]) -> None:
+async def _submit_batch(
+    message: Message,
+    ctx: AppContext,
+    owner_id: int,
+    urls: list[str],
+    *,
+    prevalidated: list[ValidatedUrl] | None = None,
+) -> None:
     total = len(urls)
     if total > MAX_BATCH_LINKS:
         await message.reply(messages.BATCH_TOO_LARGE)
@@ -232,13 +266,16 @@ async def _submit_batch(message: Message, ctx: AppContext, owner_id: int, urls: 
 
     links: list[tuple[int, ValidatedUrl]] = []
     skipped: list[tuple[int, BotError]] = []
-    for number, url in enumerate(urls, start=1):
-        try:
-            validated = validate_url(url, extra_hosts=ctx.extra_hosts)
-        except BotError as error:
-            skipped.append((number, error))
-        else:
-            links.append((number, validated))
+    if prevalidated is not None:
+        links = list(enumerate(prevalidated, start=1))
+    else:
+        for number, url in enumerate(urls, start=1):
+            try:
+                validated = validate_url(url, extra_hosts=ctx.extra_hosts)
+            except BotError as error:
+                skipped.append((number, error))
+            else:
+                links.append((number, validated))
 
     if not links:
         await message.reply(messages.batch_receipt(queued=0, total=total, skipped=skipped))
@@ -263,7 +300,9 @@ async def _submit_batch(message: Message, ctx: AppContext, owner_id: int, urls: 
 
 
 async def on_other(message: Message) -> None:
-    """Photos, stickers, voice notes, ... : answer politely, never process."""
+    """Photos, stickers, voice notes, ... : silent in groups, polite reminder in private chats."""
+    if _is_group(message):
+        return
     await message.answer(messages.UNSUPPORTED_MESSAGE_TYPE)
 
 
