@@ -532,6 +532,50 @@ def tiktok_soundtrack_urls(music: Any, *, allow_http: bool = False) -> tuple[str
     return tuple(urls)
 
 
+def _tiktok_audio_streams(
+    raw: Any, used_bases: set[str], *, cookie_header: str, allow_http: bool
+) -> tuple[list[FormatDescriptor], dict[str, YtFormatSource]]:
+    """The separate audio tracks of a DASH-format TikTok post (`video.bitrateAudioInfo`), one per quality."""
+    formats: list[FormatDescriptor] = []
+    sources: dict[str, YtFormatSource] = {}
+    for idx, entry in enumerate(raw if isinstance(raw, list) else ()):
+        if not isinstance(entry, dict):
+            continue
+        urls = entry.get("UrlList")
+        mirrors = [urls.get(key) for key in ("MainUrl", "BackupUrl", "FallbackUrl")] if isinstance(urls, dict) else urls
+        url = next(
+            (
+                u
+                for u in (mirrors if isinstance(mirrors, list) else ())
+                if isinstance(u, str) and _url_allowed(u, allow_http=allow_http)
+            ),
+            None,
+        )
+        if url is None:
+            continue
+        bitrate = _int_like(entry.get("Bitrate"))
+        fid = _safe_format_base(f"audio_{entry.get('AudioQualityString') or idx}", f"audio_{idx}", used_bases)
+        formats.append(
+            FormatDescriptor(
+                format_id=fid,
+                has_video=False,
+                has_audio=True,
+                vcodec="none",
+                acodec="aac",
+                ext="m4a",
+                tbr=round(bitrate / 1000.0, 3) if bitrate else None,
+                filesize=_int_like(entry.get("AudioDataSize")),
+            )
+        )
+        sources[fid] = YtFormatSource(
+            url=url,
+            protocol=urlsplit(url).scheme.lower(),
+            ext="m4a",
+            headers=_tiktok_media_headers(url, cookie_header),
+        )
+    return formats, sources
+
+
 def _tiktok_redirect_allowed(url: str, *, allow_http: bool, allowed_local_host: str | None = None) -> bool:
     if not _url_allowed(url, allow_http=allow_http):
         return False
@@ -654,6 +698,10 @@ def parse_tiktok_rehydration(
     formats: list[FormatDescriptor] = []
     sources: dict[str, YtFormatSource] = {}
     used_bases: set[str] = set()
+    # Long videos come as DASH: those renditions hold the picture only, and the sound is listed separately.
+    audio_formats, audio_sources = _tiktok_audio_streams(
+        video.get("bitrateAudioInfo"), used_bases, cookie_header=cookie_header, allow_http=allow_http
+    )
 
     raw_bi = video.get("bitrateInfo")
     if isinstance(raw_bi, list):
@@ -666,6 +714,9 @@ def parse_tiktok_rehydration(
             url_list = play_addr.get("UrlList") or play_addr.get("urlList")
             if not isinstance(url_list, list):
                 continue
+            video_only = str(entry.get("Format") or "").strip().lower() == "dash"
+            if video_only and not audio_formats:
+                continue  # a silent rendition with no sound to add: a muxed one has to be chosen instead
             gear = str(entry.get("GearName") or "").strip()
             codec = _tiktok_codec(entry.get("CodecType") or video.get("codecType"), gear)
             bitrate = _int_like(entry.get("Bitrate"))
@@ -682,11 +733,11 @@ def parse_tiktok_rehydration(
                     FormatDescriptor(
                         format_id=fid,
                         has_video=True,
-                        has_audio=True,
+                        has_audio=not video_only,
                         width=w,
                         height=h,
                         vcodec=codec,
-                        acodec="aac",
+                        acodec="none" if video_only else "aac",
                         ext="mp4",
                         tbr=tbr,
                         filesize=size,
@@ -698,6 +749,9 @@ def parse_tiktok_rehydration(
                     ext="mp4",
                     headers=_tiktok_media_headers(raw_url, cookie_header),
                 )
+    if any(f.has_video and not f.has_audio for f in formats):
+        formats += audio_formats
+        sources.update(audio_sources)
 
     if not formats:
         v_codec = _tiktok_codec(video.get("codecType"))

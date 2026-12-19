@@ -572,6 +572,73 @@ def test_fast_tiktok_and_instagram_parsers() -> None:
     assert exc_info.value.code is ErrorCode.ACCESS_RESTRICTED
     assert exc_info.value.reason == "tiktok_post_unavailable"
 
+    # TikTok long videos come as DASH: those renditions hold the picture only and the sound is listed
+    # separately. The pick must merge the two - never send the silent rendition on its own.
+    from copy import deepcopy
+
+    from app.media.quality import exact_choice_bytes, select_format
+
+    long_payload = deepcopy(tt_payload)
+    long_video = long_payload["__DEFAULT_SCOPE__"]["webapp.video-detail"]["itemInfo"]["itemStruct"]["video"]
+    long_video["bitrateInfo"] = [
+        {
+            "GearName": "adapt_lowest_1080_1",
+            "CodecType": "h265_hvc1",
+            "Format": "dash",
+            "Bitrate": 1_571_350,
+            "PlayAddr": {
+                "Width": 1080,
+                "Height": 1920,
+                "DataSize": "18485775",
+                "UrlList": ["https://v16.tiktokcdn.com/v1080.mp4"],
+            },
+        },
+        {
+            "GearName": "normal_540_0",
+            "CodecType": "h264",
+            "Format": "mp4",
+            "Bitrate": 1_176_307,
+            "PlayAddr": {
+                "Width": 576,
+                "Height": 1024,
+                "DataSize": "27833044",
+                "UrlList": ["https://v16.tiktokcdn.com/v540.mp4"],
+            },
+        },
+    ]
+    long_video["bitrateAudioInfo"] = [
+        {
+            "Bitrate": 33_044,
+            "AudioDataSize": "779001",
+            "AudioQualityString": "adapt",
+            "UrlList": {
+                "MainUrl": "https://v16.tiktokcdn.com/a33.m4a",
+                "BackupUrl": "https://v19.tiktokcdn.com/a33.m4a",
+            },
+        },
+        {
+            "Bitrate": 64_892,
+            "AudioDataSize": "1536900",
+            "AudioQualityString": "adapt_lower",
+            "UrlList": {"MainUrl": "https://v16.tiktokcdn.com/a64.m4a"},
+        },
+    ]
+    long_res = parse_tiktok_rehydration(long_payload, "7123456789012345678")
+    assert long_res is not None
+    tracks = {f.format_id: f for f in long_res.formats}
+    assert tracks["adapt_lowest_1080_1-0"].has_audio is False and tracks["normal_540_0-0"].has_audio is True
+    pick = select_format(long_res.formats)
+    assert pick.merge and pick.video is not None and pick.audio is not None
+    assert (pick.video.format_id, pick.audio.format_id) == ("adapt_lowest_1080_1-0", "audio_adapt_lower")
+    assert exact_choice_bytes(pick) == 18_485_775 + 1_536_900
+    sound = long_res.sources["audio_adapt_lower"]
+    assert (sound.url, sound.ext) == ("https://v16.tiktokcdn.com/a64.m4a", "m4a")
+    # No audio track listed: the silent renditions are left out, so the pick is one that has sound.
+    del long_video["bitrateAudioInfo"]
+    muxed_only = parse_tiktok_rehydration(long_payload, "7123456789012345678")
+    assert muxed_only is not None and [f.format_id for f in muxed_only.formats] == ["normal_540_0-0"]
+    assert select_format(muxed_only.formats).merge is False
+
     # Instagram HTML with xig_polaris_media mixed carousel + DASH XML.
     dash_xml = (
         '<MPD mediaPresentationDuration="PT12.5S">'
