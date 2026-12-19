@@ -846,7 +846,7 @@ class TelegramDeliverer:
         filename = (
             "tiktok_soundtrack.mp3" if (not requested or is_photo_soundtrack) else f"{job.platform.value}_audio.mp3"
         )
-        caption = original_link_line(job.original_url) if requested else None
+        caption = original_link_line(job.original_url) if requested and not is_photo_soundtrack else None
         timeout = self._s.upload_timeout_seconds if requested else min(8, self._s.upload_timeout_seconds)
         try:
             if soundtrack.size_bytes > self._s.file_cap_bytes:

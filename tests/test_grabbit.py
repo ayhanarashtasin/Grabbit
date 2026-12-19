@@ -1924,6 +1924,7 @@ async def test_tiktok_single_photo_soundtrack_button_on_demand(tmp_path: Path) -
     assert ext.from_video_flags == [False]
     assert len(bot.sent_audios) == 1
     assert bot.sent_audios[0]["title"] == "TikTok soundtrack"
+    assert bot.sent_audios[0]["caption"] is None
 
     # Missing soundtrack reports soundtrack_unavailable cleanly.
     ext.return_track = False
