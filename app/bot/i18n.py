@@ -1540,6 +1540,43 @@ for _code, (_burst, _daily) in _EXTRA_BURST_DAILY.items():
     LOCALES[_code]["daily_limit"] = _daily
 assert set(_EXTRA_BURST_DAILY) == SUPPORTED_LANGS
 
+_SOUNDTRACK_BUTTON: dict[str, str] = {
+    "en": "Download Soundtrack",
+    "ru": "Скачать звук",
+    "es": "Descargar sonido",
+    "pt": "Baixar trilha sonora",
+    "it": "Scarica audio",
+    "fr": "Télécharger le son",
+    "de": "Sound herunterladen",
+    "pl": "Pobierz dźwięk",
+    "ar": "تحميل الصوت",
+    "fa": "دانلود صدا",
+    "uk": "Завантажити звук",
+    "be": "Спампаваць гук",
+    "hi": "साउंडट्रैक डाउनलोड करें",
+    "hu": "Hang letöltése",
+    "kk": "Әуенді жүктеу",
+    "uz": "Ovozni yuklash",
+    "zh-hans": "下载配乐",
+    "zh-hant": "下載配樂",
+    "ja": "サウンドを保存",
+    "ko": "사운드 다운로드",
+    "bg": "Изтегли звук",
+    "sr": "Preuzmi zvuk",
+    "tr": "Sesi indir",
+    "ur": "ساؤنڈ ٹریک ڈاؤن لوڈ کریں",
+    "he": "הורד פסקול",
+    "fil": "I-download ang tunog",
+    "id": "Unduh suara",
+    "vi": "Tải âm thanh",
+    "nl": "Geluid downloaden",
+    "th": "ดาวน์โหลดเสียง",
+}
+
+for _code, _label in _SOUNDTRACK_BUTTON.items():
+    LOCALES[_code]["soundtrack_button"] = _label
+assert set(_SOUNDTRACK_BUTTON) == SUPPORTED_LANGS
+
 
 def t(lang: str | None, key: str) -> str:
     """Return the localized string for `lang`, falling back to English."""

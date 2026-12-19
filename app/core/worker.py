@@ -31,7 +31,6 @@ from app.core.contracts import (
     DeliveryOutcome,
     ExtractionRequest,
     ExtractionResult,
-    ItemKind,
     JobState,
     Platform,
     PostDetails,
@@ -55,7 +54,6 @@ _TIKTOK_429_WINDOW_SECONDS = 15.0
 _TIKTOK_DIRECT_429_THRESHOLD = 2
 _TIKTOK_PROXY_429_THRESHOLD = 5
 _POST_DETAILS_TIMEOUT_SECONDS = 5.0
-_SOUNDTRACK_TIMEOUT_SECONDS = 8.0
 
 
 @dataclasses.dataclass
@@ -78,7 +76,6 @@ class RunContext:
     resolved_post_hint: str | None = None
     owner_only: bool = False
     expected_count: int | None = None
-    single_photo: bool = False
     status_tasks: list[asyncio.Task[None]] = dataclasses.field(default_factory=list)
     batch: BatchPosition | None = None
 
@@ -213,13 +210,6 @@ class JobRunner:
                 await self._deliver_audio(handle, validated, workspace, ctx)
                 return
             await self._deliver_post(handle, validated, workspace, ctx)
-            if (
-                ctx.state is JobState.COMPLETED
-                and ctx.single_photo
-                and job.platform is Platform.TIKTOK
-                and job.delivery_mode is DeliveryMode.MEDIA
-            ):
-                await self._deliver_soundtrack(handle, validated, workspace)
         finally:
             drop_discovery = getattr(self.extractor, "drop_cached_discovery", None)
             if drop_discovery is not None:
@@ -283,9 +273,6 @@ class JobRunner:
             ctx.cache_hit = True
             ctx.outcome = outcome
             ctx.expected_count = cached.expected_count
-            ctx.single_photo = (
-                cached.expected_count == len(cached.items) == 1 and cached.items[0].kind is ItemKind.PHOTO
-            )
             ctx.state = _decide_direct_state(len(cached.items), outcome)
             if ctx.state is JobState.FAILED:
                 code = next(iter(outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED)
@@ -388,9 +375,6 @@ class JobRunner:
             finally:
                 ctx.telegram_s = round(time.monotonic() - start, 1)
             ctx.state = decide_final_state(ctx.result, ctx.outcome)
-            ctx.single_photo = (
-                ctx.result.expected_count == len(ctx.result.assets) == 1 and ctx.result.assets[0].kind is ItemKind.PHOTO
-            )
             if ctx.state is JobState.FAILED:
                 code = next(iter(ctx.outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED)
                 ctx.error = BotError(code)
@@ -446,6 +430,11 @@ class JobRunner:
         s = self.settings
         job = handle.job
         request = self._resolved_request(handle, validated)
+        from_video = not (
+            job.platform is Platform.TIKTOK
+            and job.delivery_mode is DeliveryMode.MEDIA
+            and job.parent_job_id is not None
+        )
 
         async def attempt() -> Soundtrack:
             self.workspaces.clear(workspace)
@@ -453,11 +442,13 @@ class JobRunner:
             try:
                 async with asyncio.timeout(s.extraction_timeout_seconds + 5):
                     track = await self.extractor.fetch_soundtrack(
-                        request, workspace, deadline, max_bytes=s.max_temp_bytes_per_job, from_video=True
+                        request, workspace, deadline, max_bytes=s.max_temp_bytes_per_job, from_video=from_video
                     )
             except TimeoutError:
                 raise BotError(ErrorCode.DOWNLOAD_TIMEOUT, "hard audio extraction timeout") from None
             if track is None:
+                if not from_video:
+                    raise BotError(ErrorCode.NOT_FOUND_OR_EXPIRED, reason="soundtrack_unavailable")
                 raise BotError(ErrorCode.MEDIA_INVALID, reason="audio_conversion_failed")
             return track
 
@@ -477,32 +468,6 @@ class JobRunner:
         ctx.state = _decide_direct_state(1, ctx.outcome)
         if ctx.state is JobState.FAILED:
             ctx.error = BotError(next(iter(ctx.outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED))
-
-    async def _deliver_soundtrack(self, handle: JobHandle, validated: ValidatedUrl, workspace: Path) -> None:
-        fetch = getattr(self.extractor, "fetch_soundtrack", None)
-        send = getattr(self.deliverer, "deliver_soundtrack", None)
-        if fetch is None or send is None or handle.cancel_event.is_set() or time.monotonic() < self._tiktok_retry_at:
-            return
-        try:
-            max_bytes = self.settings.max_temp_bytes_per_job - self.workspaces.tree_size(workspace)
-            if max_bytes <= 0:
-                return
-            request = self._resolved_request(handle, validated)
-            timeout = min(self.settings.extraction_timeout_seconds, _SOUNDTRACK_TIMEOUT_SECONDS)
-            try:
-                async with asyncio.timeout(timeout):
-                    track = await fetch(request, workspace, Deadline(timeout), max_bytes=max_bytes)
-            except BotError as err:
-                if err.code is ErrorCode.RATE_LIMITED:
-                    self._pause_tiktok(err)
-                raise
-            if track is not None and not handle.cancel_event.is_set():
-                await send(handle.job, track, workspace)
-        except Exception as exc:
-            # Optional audio never turns a confirmed photo into a failed job.
-            log_event(
-                log, logging.INFO, "TikTok soundtrack skipped", job_id=handle.job.id, error_type=type(exc).__name__
-            )
 
     async def _store_media_cache(self, job, ctx: RunContext, *, expected: int | None) -> None:
         if (

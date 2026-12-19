@@ -27,6 +27,7 @@ from app.bot.keyboards import (
     ORIGINAL_PREFIX,
     RETRY_PREFIX,
     SETTINGS_PREFIX,
+    SOUNDTRACK_PREFIX,
     caption_view_keyboard,
     language_keyboard,
     parse_job_callback,
@@ -174,6 +175,14 @@ async def on_caption(
     )
 
 
+async def on_soundtrack(
+    cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
+    await _follow_up(
+        cq, ctx, owner_id, prefix=SOUNDTRACK_PREFIX, original=False, soundtrack=True, is_admin=is_admin, lang=lang
+    )
+
+
 async def on_caption_view(cq: CallbackQuery, ctx: AppContext, owner_id: int, lang: str | None = None) -> None:
     data = cq.data or ""
     expanded = data.startswith(EXPAND_CAPTION_PREFIX)
@@ -232,10 +241,11 @@ async def trigger_follow_up(
     request_key: str,
     original: bool,
     caption: bool = False,
+    soundtrack: bool = False,
     is_admin: bool = False,
     lang: str | None = None,
 ) -> FollowUpOutcome:
-    """Validate and enqueue an Original files, caption, or Retry request."""
+    """Validate and enqueue an Original files, caption, soundtrack, or Retry request."""
     if job_id is None:
         return FollowUpOutcome(error_text=messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
     try:
@@ -250,6 +260,17 @@ async def trigger_follow_up(
 
     if caption:
         if job.platform is not Platform.X or job.audio_only or job.caption_only or not job.delivered_count:
+            return FollowUpOutcome(
+                error_text=messages.tr(lang, "action_not_allowed", messages.ACTION_NOT_ALLOWED), alert=True
+            )
+    elif soundtrack:
+        if (
+            job.platform is not Platform.TIKTOK
+            or job.delivery_mode is not DeliveryMode.MEDIA
+            or job.audio_only
+            or job.caption_only
+            or job.delivered_count != 1
+        ):
             return FollowUpOutcome(
                 error_text=messages.tr(lang, "action_not_allowed", messages.ACTION_NOT_ALLOWED), alert=True
             )
@@ -276,7 +297,7 @@ async def trigger_follow_up(
         if not allowed:
             return FollowUpOutcome(error_text=messages.rate_limited_text(retry_after), alert=True)
 
-    mode = DeliveryMode.ORIGINAL if original else job.delivery_mode
+    mode = DeliveryMode.MEDIA if soundtrack else (DeliveryMode.ORIGINAL if original else job.delivery_mode)
     result = await ctx.enqueue(
         owner_id=user_id,
         chat_id=job.chat_id,
@@ -285,9 +306,9 @@ async def trigger_follow_up(
         mode=mode,
         request_key=request_key,
         parent_job_id=job.id,
-        video_cap_bytes=None if caption else job.video_cap_bytes,
-        inline_photos=job.inline_photos and not original,
-        audio_only=job.audio_only,
+        video_cap_bytes=None if (caption or soundtrack) else job.video_cap_bytes,
+        inline_photos=False if soundtrack else (job.inline_photos and not original),
+        audio_only=soundtrack or job.audio_only,
         caption_only=caption or job.caption_only,
     )
     return FollowUpOutcome(result=result)
@@ -301,6 +322,7 @@ async def _follow_up(
     prefix: str,
     original: bool,
     caption: bool = False,
+    soundtrack: bool = False,
     is_admin: bool = False,
     lang: str | None = None,
 ) -> None:
@@ -315,6 +337,7 @@ async def _follow_up(
         request_key=cq.id,  # fresh logical request id; a re-delivered callback becomes DUPLICATE
         original=original,
         caption=caption,
+        soundtrack=soundtrack,
         is_admin=is_admin,
         lang=lang,
     )
@@ -332,6 +355,9 @@ async def _follow_up(
                 if result.waiting
                 else messages.tr(lang, "fetching_caption", messages.FETCHING_CAPTION),
             )
+        elif soundtrack:
+            await _answer(cq, messages.tr(lang, "fetching_audio", messages.FETCHING_AUDIO))
+            await ctx.notifier.ack(result.handle.job)
         else:
             await _answer(cq, "Fetching original files..." if original else "Retrying...")
             await ctx.notifier.ack(result.handle.job)
@@ -350,6 +376,7 @@ def create_router() -> Router:
     r.callback_query.register(on_original, F.data.startswith(ORIGINAL_PREFIX))
     r.callback_query.register(on_retry, F.data.startswith(RETRY_PREFIX))
     r.callback_query.register(on_caption, F.data.startswith(CAPTION_PREFIX))
+    r.callback_query.register(on_soundtrack, F.data.startswith(SOUNDTRACK_PREFIX))
     r.callback_query.register(on_caption_view, F.data.startswith((EXPAND_CAPTION_PREFIX, COLLAPSE_CAPTION_PREFIX)))
     r.callback_query.register(on_unknown)  # catch-all: must stay last
     return r

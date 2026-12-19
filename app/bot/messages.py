@@ -83,6 +83,7 @@ INTERNAL_ERROR = "Something went wrong on my side. Please try again later."
 RETRY_BUTTON = "Retry"
 ORIGINAL_BUTTON = "Original files"
 CAPTION_BUTTON = "Download Caption"
+SOUNDTRACK_BUTTON = "Download Soundtrack"
 SETTINGS_SAVED = "Saved."
 SETTINGS_TEXT = "Link settings\n\nChoose a category to change your settings for new links."
 SETTINGS_SECTION_TEXT = {
@@ -216,6 +217,7 @@ _REASON_TEXT = {
     ("MEDIA_INVALID", "audio_conversion_failed"): "I couldn't extract a complete MP3 from this video.",
     ("FILE_TOO_LARGE", "audio_too_large"): "The MP3 exceeds the Telegram upload limit.",
     ("NOT_FOUND_OR_EXPIRED", "caption_unavailable"): "I couldn't retrieve a caption image for this X post.",
+    ("NOT_FOUND_OR_EXPIRED", "soundtrack_unavailable"): "No soundtrack is available for this post.",
     ("AUTH_REQUIRED", "story"): (
         "This public Story requires an authorized Instagram session. The bot owner needs to configure it."
     ),

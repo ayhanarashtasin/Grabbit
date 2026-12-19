@@ -66,6 +66,7 @@ from app.core.contracts import (
     ExtractionResult,
     ItemKind,
     JobRecord,
+    Platform,
     PostDetails,
     Soundtrack,
 )
@@ -274,7 +275,17 @@ class TelegramDeliverer:
 
         stop = False
         lang = await self._db.get_language(job.owner_id)
-        keyboard = None if plan.link_message else media_keyboard(job, original=plan.button_on_media, lang=lang)
+        soundtrack = (
+            job.platform is Platform.TIKTOK
+            and job.delivery_mode is DeliveryMode.MEDIA
+            and result.expected_count == len(result.assets) == 1
+            and result.assets[0].kind is ItemKind.PHOTO
+        )
+        keyboard = (
+            None
+            if plan.link_message
+            else media_keyboard(job, original=plan.button_on_media, soundtrack=soundtrack, lang=lang)
+        )
         for batch_index, step in enumerate(plan.steps):
             if stop:  # an earlier batch had an uncertain/blocked outcome: do not pile more sends on top
                 for pos in step.positions:
@@ -321,7 +332,17 @@ class TelegramDeliverer:
         acc = _Accumulator()
         stop = False
         lang = await self._db.get_language(job.owner_id)
-        kb = None if attribution.link_message else media_keyboard(job, original=attribution.button_on_media, lang=lang)
+        soundtrack = (
+            job.platform is Platform.TIKTOK
+            and job.delivery_mode is DeliveryMode.MEDIA
+            and cached.expected_count == len(items) == 1
+            and items[0].kind is ItemKind.PHOTO
+        )
+        kb = (
+            None
+            if attribution.link_message
+            else media_keyboard(job, original=attribution.button_on_media, soundtrack=soundtrack, lang=lang)
+        )
         for batch_index, (batch, caption) in enumerate(zip(batches, attribution.captions, strict=True)):
             positions = [i.position for i in batch]
             if stop:
@@ -821,7 +842,10 @@ class TelegramDeliverer:
         self, job: JobRecord, soundtrack: Soundtrack, workspace: Path, batch_index: int, positions: list[int]
     ) -> StepResult:
         requested = bool(positions)
-        filename = f"{job.platform.value}_audio.mp3" if requested else "tiktok_soundtrack.mp3"
+        is_photo_soundtrack = job.platform is Platform.TIKTOK and job.delivery_mode is DeliveryMode.MEDIA
+        filename = (
+            "tiktok_soundtrack.mp3" if (not requested or is_photo_soundtrack) else f"{job.platform.value}_audio.mp3"
+        )
         caption = original_link_line(job.original_url) if requested else None
         timeout = self._s.upload_timeout_seconds if requested else min(8, self._s.upload_timeout_seconds)
         try:
@@ -837,7 +861,7 @@ class TelegramDeliverer:
                         job.chat_id,
                         FdInputFile(fd, filename, soundtrack.size_bytes),
                         caption=caption,
-                        title="Video audio" if requested else "TikTok soundtrack",
+                        title="TikTok soundtrack" if (not requested or is_photo_soundtrack) else "Video audio",
                         duration=round(soundtrack.duration_seconds),
                         reply_parameters=reply,
                         request_timeout=timeout,

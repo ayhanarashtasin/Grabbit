@@ -18,6 +18,7 @@ ORIGINAL_PREFIX = "orig:"
 ORIG_CMD_PREFIX = "/orig_"
 RETRY_PREFIX = "retry:"
 CAPTION_PREFIX = "caption:"
+SOUNDTRACK_PREFIX = "sound:"
 EXPAND_CAPTION_PREFIX = "expand-caption:"
 COLLAPSE_CAPTION_PREFIX = "collapse-caption:"
 SETTINGS_PREFIX = "set:"
@@ -51,10 +52,19 @@ def _original_button(job_id: str, *, lang: str | None = None) -> InlineKeyboardB
     )
 
 
-def media_keyboard(job: JobRecord, *, original: bool, lang: str | None = None) -> InlineKeyboardMarkup | None:
+def media_keyboard(
+    job: JobRecord, *, original: bool, soundtrack: bool = False, lang: str | None = None
+) -> InlineKeyboardMarkup | None:
     buttons = []
     if original:
         buttons.append(_original_button(job.id, lang=lang))
+    if soundtrack:
+        buttons.append(
+            InlineKeyboardButton(
+                text=messages.tr(lang, "soundtrack_button", messages.SOUNDTRACK_BUTTON),
+                callback_data=SOUNDTRACK_PREFIX + job.id,
+            )
+        )
     if job.platform is Platform.X:
         buttons.append(
             InlineKeyboardButton(

@@ -1418,3 +1418,183 @@ async def test_burst_forwards_queue_single_notice_dedup_and_daily_cap() -> None:
     # Localized variants work for all 30 languages.
     assert messages.burst_queued_text(lang="es") == i18n.t("es", "burst_queued")
     assert "80" in messages.daily_limit_text(80, lang="es")
+
+
+async def test_tiktok_single_photo_soundtrack_button_on_demand(tmp_path: Path) -> None:
+    from app.bot import i18n
+    from app.core.contracts import (
+        Access,
+        ExtractionRequest,
+        ExtractionResult,
+        ItemDescriptor,
+        ItemKind,
+        MediaAsset,
+        PostManifest,
+        PostType,
+        Soundtrack,
+    )
+
+    payload = b"\xff\xd8\xff\xe0" + b"0" * 512
+    audio_payload = b"ID3fake-soundtrack" * 128
+
+    class _PhotoExtractor:
+        def __init__(self) -> None:
+            self.from_video_flags: list[bool] = []
+            self.return_track = True
+
+        async def resolve(self, validated: Any, deadline: Any) -> Any:
+            return validated
+
+        async def discover(self, request: ExtractionRequest, workspace: Path, deadline: Any) -> PostManifest:
+            return PostManifest(
+                platform=Platform.TIKTOK,
+                post_id="777888999",
+                post_type=PostType.PHOTO,
+                access=Access.PERMITTED_PUBLIC,
+                expected_count=1,
+                count_verified=True,
+                items=[ItemDescriptor(source_item_id="p1", position=0, kind=ItemKind.PHOTO)],
+            )
+
+        async def fetch(
+            self, request: ExtractionRequest, manifest: PostManifest, workspace: Path, deadline: Any
+        ) -> ExtractionResult:
+            out = (workspace / "slide.jpg").resolve()
+            out.write_bytes(payload)
+            return ExtractionResult(
+                expected_count=1,
+                completeness="complete",
+                assets=[
+                    MediaAsset(
+                        position=0,
+                        source_item_id="p1",
+                        kind=ItemKind.PHOTO,
+                        mime_type="image/jpeg",
+                        local_path=out,
+                        size_bytes=len(payload),
+                        sha256=__import__("hashlib").sha256(payload).hexdigest(),
+                        container="jpeg",
+                        width=1080,
+                        height=1440,
+                    )
+                ],
+            )
+
+        async def fetch_soundtrack(
+            self, request: ExtractionRequest, workspace: Path, deadline: Any, *, max_bytes: int, from_video: bool = False
+        ) -> Soundtrack | None:
+            self.from_video_flags.append(from_video)
+            if not self.return_track:
+                return None
+            out = (workspace / "track.mp3").resolve()
+            out.write_bytes(audio_payload)
+            return Soundtrack(local_path=out, size_bytes=len(audio_payload), duration_seconds=15.0)
+
+        async def health(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            return None
+
+    db = MemoryDatabase()
+    settings = Settings(
+        _env_file=None, work_dir=tmp_path / "tt_jobs", data_dir=tmp_path / "tt_data", media_cache_ttl_seconds=3600
+    )
+    bot = FakeBot()
+    ws = WorkspaceManager(settings.work_dir)
+    ext = _PhotoExtractor()
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    deliverer = TelegramDeliverer(bot, db, settings, ws)  # type: ignore[arg-type]
+    runner = JobRunner(settings=settings, db=db, extractor=ext, deliverer=deliverer, notifier=notifier, workspaces=ws)  # type: ignore[arg-type]
+    queue = JobQueue(db, max_queue_size=10, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, db=db, queue=queue, notifier=notifier)  # type: ignore[arg-type]
+
+    v = validate_url("https://www.tiktok.com/@u/photo/777888999")
+    j_photo = db.new_job_record(
+        job_id="e" * 32,
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=50,
+        original_url=v.original_url,
+        platform=v.platform,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    req = ExtractionRequest(
+        job_id=__import__("uuid").UUID(j_photo.id),
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=50,
+        original_url=v.original_url,
+        extraction_url=v.extraction_url,
+        platform=v.platform,
+        delivery_mode=DeliveryMode.MEDIA,
+        post_hint=v.post_hint,
+    )
+    assert await db.reserve_job(j_photo, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(JobHandle(job=j_photo, request=req, validated=v))
+    assert bot.sent_audios == []
+    assert ext.from_video_flags == []
+    kb = bot.sent_photos[-1]["reply_markup"]
+    assert kb is not None
+    assert kb.inline_keyboard[0][0].text == "Download Soundtrack"
+    assert kb.inline_keyboard[0][0].callback_data == keyboards.SOUNDTRACK_PREFIX + j_photo.id
+
+    # Cache hit also keeps the Download Soundtrack button.
+    j_cached = db.new_job_record(
+        job_id="f" * 32,
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=51,
+        original_url=v.original_url,
+        platform=v.platform,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    req_c = req.model_copy(update={"job_id": __import__("uuid").UUID(j_cached.id), "origin_message_id": 51})
+    assert await db.reserve_job(j_cached, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(JobHandle(job=j_cached, request=req_c, validated=v))
+    assert bot.sent_audios == []
+    assert bot.sent_photos[-1]["reply_markup"].inline_keyboard[0][0].callback_data == (
+        keyboards.SOUNDTRACK_PREFIX + j_cached.id
+    )
+
+    # Tapping the button enqueues an on-demand TikTok photo soundtrack job (from_video=False).
+    cq = _DummyCallback(
+        user_id=42, data=keyboards.SOUNDTRACK_PREFIX + j_photo.id, message=_DummyMessage(user_id=42), cq_id="snd1"
+    )
+    await callbacks.on_soundtrack(cq, ctx, owner_id=42)  # type: ignore[arg-type]
+    assert cq.answered[-1] == (messages.FETCHING_AUDIO, False)
+    handle = queue.active_for(42)
+    assert handle is not None
+    assert handle.job.audio_only is True
+    assert handle.job.delivery_mode is DeliveryMode.MEDIA
+    assert handle.job.parent_job_id == j_photo.id
+    await runner.run(handle)
+    assert ext.from_video_flags == [False]
+    assert len(bot.sent_audios) == 1
+    assert bot.sent_audios[0]["title"] == "TikTok soundtrack"
+
+    # Missing soundtrack reports soundtrack_unavailable cleanly.
+    ext.return_track = False
+    j_none = db.new_job_record(
+        job_id="9" * 32,
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=52,
+        original_url=v.original_url,
+        platform=v.platform,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        audio_only=True,
+        parent_job_id=j_photo.id,
+    )
+    req_n = req.model_copy(update={"job_id": __import__("uuid").UUID(j_none.id), "origin_message_id": 52})
+    assert await db.reserve_job(j_none, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(JobHandle(job=j_none, request=req_n, validated=v))
+    done_none = await db.get_job(j_none.id)
+    assert done_none is not None and done_none.state is JobState.FAILED
+    assert messages.error_text(BotError(ErrorCode.NOT_FOUND_OR_EXPIRED, reason="soundtrack_unavailable")) == (
+        "No soundtrack is available for this post."
+    )
+    assert i18n.t("es", "soundtrack_button") == "Descargar sonido"
