@@ -776,6 +776,151 @@ async def test_instagram_ready_made_h264_outranks_same_size_vp9(tmp_path: Path) 
     assert heads.urls == []
 
 
+async def test_tiktok_alternate_audio_is_judged_by_its_header_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import uuid4
+
+    from app.core.contracts import FormatDescriptor, Processing
+    from app.core.deadline import Deadline
+    from app.extractors import tiktok as tiktok_module
+    from app.extractors.base import Discovered, ExtractionContext
+    from app.extractors.tiktok import TikTokAdapter
+    from app.extractors.ytdlp_runner import YtFormatSource
+    from app.media.probe import AudioProbeInfo, ProbeInfo
+    from app.media.tiktok_audio import audio_cannot_be_better
+
+    def audio(kbps: int, codec: str = "aac") -> AudioProbeInfo:
+        return AudioProbeInfo(
+            "mov,mp4", codec, 20.0, bit_rate=kbps * 1000, sample_rate=44100, channels=2, start_seconds=0.0
+        )
+
+    # 1. Codec and bitrate are stated in the MP4 header, so they can rule an alternate out before it is fetched.
+    assert audio_cannot_be_better(audio(32), audio(64)) and audio_cannot_be_better(audio(70), audio(64))
+    assert audio_cannot_be_better(audio(128, "opus"), audio(64)) and audio_cannot_be_better(audio(0), audio(64))
+    assert not audio_cannot_be_better(audio(71), audio(64)) and not audio_cannot_be_better(audio(128), audio(97))
+
+    play, download = "https://v16.tiktokcdn.com/play.mp4", "https://v16.tiktokcdn.com/download.mp4"
+    post = "7123456789012345678"
+    stream = FormatDescriptor(
+        format_id="normal_720_0-0", has_video=True, has_audio=True, width=720, height=1280, vcodec="h264",
+        acodec="aac", ext="mp4",
+    )  # fmt: skip
+    chosen = ProbeInfo(
+        kind=ItemKind.VIDEO, container="mp4", mime_type="video/mp4", size_bytes=64, width=720, height=1280,
+        duration_seconds=20.0, video_codec="h264", audio_codec="aac", pix_fmt="yuv420p", has_audio=True, sha256=None,
+    )  # fmt: skip
+
+    class _Cdn:
+        def __init__(self, head: tuple[bytes, int] | None) -> None:
+            self.head, self.heads, self.files, self.caps = head, [], [], []
+
+        async def read_head(self, url: str, deadline: Deadline, **_kwargs: Any):
+            self.heads.append(url)
+            return self.head
+
+        async def download_many(self, targets: Any, workspace: Path, deadline: Deadline, *, max_file_bytes=None):
+            for target in targets:
+                self.files.append(target.url)
+                self.caps.append(max_file_bytes)
+                target.dest.write_bytes(bytes(64))
+            return {target.key: target.dest for target in targets}
+
+    async def fetch(
+        header: AudioProbeInfo | BotError | None,
+        *,
+        upgrade: bool = False,
+        alternate_url: str = download,
+        max_temp: int | None = None,
+    ):
+        """One video through the adapter; `header` is what the alternate's first bytes say about its audio."""
+        workspace = tmp_path / uuid4().hex
+        workspace.mkdir()
+        cdn = _Cdn(None if header is None else (b"mp4 header", 1_000_000))
+        merged: list[str] = []
+
+        async def probe_chosen(path: Path, **_kwargs: Any):
+            return chosen, audio(64)
+
+        async def probe_head(path: Path, **_kwargs: Any):
+            assert path.name == "tiktok-audio-alternate-head.mp4"
+            assert await asyncio.to_thread(path.read_bytes) == b"mp4 header"
+            if isinstance(header, BotError):
+                raise header
+            return header
+
+        async def merge(
+            original: Path, alternate: Path, dest: Path, original_audio: AudioProbeInfo, *_a: Any, **_k: Any
+        ):
+            merged.append(alternate.name)
+            if upgrade:
+                await asyncio.to_thread(dest.write_bytes, bytes(80))
+            return (dest, chosen) if upgrade else None
+
+        monkeypatch.setattr(tiktok_module, "probe_video_and_audio", probe_chosen)
+        monkeypatch.setattr(tiktok_module, "probe_audio_file", probe_head)
+        monkeypatch.setattr(tiktok_module, "copy_better_tiktok_audio_with_probe", merge)
+        ctx = ExtractionContext(
+            ytdlp=None, gallerydl=None, downloader=cdn, runner=object(), native_hevc=True, max_temp_bytes=max_temp,
+        )  # type: ignore[arg-type]  # fmt: skip
+        manifest = PostManifest(
+            platform=Platform.TIKTOK, post_id=post, post_type=PostType.VIDEO, access=Access.PERMITTED_PUBLIC,
+            expected_count=1, count_verified=True,
+            items=[
+                ItemDescriptor(
+                    source_item_id=post, position=0, kind=ItemKind.VIDEO, width=720, height=1280,
+                    candidate_formats=[stream],
+                )
+            ],
+        )  # fmt: skip
+        found = Discovered(
+            manifest, "fast_tiktok", nums={0: 1}, yt_duration=20.0, hint="video",
+            yt_sources={stream.format_id: YtFormatSource(url=play, protocol="https", ext="mp4")},
+            tiktok_download_source=YtFormatSource(url=alternate_url, protocol="https", ext="mp4"),
+        )  # fmt: skip
+        request = ExtractionRequest(
+            job_id=uuid4(), owner_id=1, chat_id=1, origin_message_id=1, platform=Platform.TIKTOK, post_hint="video",
+            original_url=f"https://www.tiktok.com/@u/video/{post}",
+            extraction_url=f"https://www.tiktok.com/@u/video/{post}",
+        )  # fmt: skip
+        outcome = await TikTokAdapter(ctx)._fetch_ytdlp(request, found, workspace, Deadline(30))
+        return outcome.items[0], cdn, merged, sorted(p.name for p in workspace.iterdir())
+
+    # 2. The usual case: the alternate's audio is worse. Only its first bytes are read; the file is never fetched.
+    item, cdn, merged, left = await fetch(audio(32))
+    assert (cdn.heads, cdn.files, merged) == ([download], [play], [])
+    assert item.processing is Processing.UNCHANGED and left == ["yt_1_direct.mp4"]
+
+    # 3. Clearly better audio: the whole file is fetched right away (alongside the chosen stream) and merged in.
+    item, cdn, merged, left = await fetch(audio(128), upgrade=True)
+    assert (cdn.files, cdn.caps[1], merged) == ([play, download], 32_000_000, ["tiktok-audio-alternate.mp4"])
+    assert item.processing is Processing.MERGED and item.path.name == "tiktok-better-audio.mp4"
+    assert left == ["tiktok-better-audio.mp4"]
+
+    # 4. Possibly better: it is fetched once the chosen stream's own audio is known, and the full check decides.
+    item, cdn, merged, left = await fetch(audio(80))
+    assert (cdn.files, merged, item.processing) == (
+        [play, download],
+        ["tiktok-audio-alternate.mp4"],
+        Processing.UNCHANGED,
+    )
+    assert left == ["yt_1_direct.mp4"]
+
+    # 5. A header that cannot be read from the first bytes changes nothing: the whole file is judged as before.
+    item, cdn, merged, _left = await fetch(BotError(ErrorCode.MEDIA_INVALID, "moov atom not found"))
+    assert (cdn.files, merged) == ([play, download], ["tiktok-audio-alternate.mp4"])
+
+    # 6. An alternate that cannot be fetched is not tried again, and one that IS the chosen stream is not looked at.
+    _item, cdn, merged, _left = await fetch(None)
+    assert (cdn.heads, cdn.files, merged) == ([download], [play], [])
+    _item, cdn, merged, _left = await fetch(audio(128), alternate_url=play)
+    assert (cdn.heads, cdn.files, merged) == ([], [play], [])
+
+    # 7. A small workspace budget still gets the upgrade, but only after the chosen stream, within what is left.
+    _item, cdn, merged, _left = await fetch(audio(128), upgrade=True, max_temp=20_000_000)
+    assert cdn.files == [play, download] and cdn.caps[1] == 20_000_000 - 64 - 64 and merged
+
+
 # ------------------------------------------------------------------ 5. Rate Limiter & Fair Multi-Owner JobQueue
 def test_rate_limiter_minute_day_and_lru() -> None:
     now = [1000.0]

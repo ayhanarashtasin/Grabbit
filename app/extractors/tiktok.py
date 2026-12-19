@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import logging
 import re
 from pathlib import Path
 from typing import Any, cast
@@ -49,17 +50,33 @@ from app.extractors.base import (
 )
 from app.extractors.direct_download import DirectDownloadUnavailable, DirectTarget, FileTooLargeDirect
 from app.extractors.fast_api import TIKTOK_REFERER, TIKTOK_USER_AGENT, tiktok_post_details, tiktok_soundtrack_urls
+from app.logging_setup import log_event
 from app.media.prepare import prepare_soundtrack
-from app.media.probe import ProbeInfo, probe_video_and_audio
+from app.media.probe import AudioProbeInfo, ProbeInfo, probe_audio_file, probe_video_and_audio
 from app.media.quality import select_format
-from app.media.tiktok_audio import copy_better_tiktok_audio_with_probe
+from app.media.tiktok_audio import audio_cannot_be_better, copy_better_tiktok_audio_with_probe
 from app.services.cleanup import WorkspaceManager
 from app.services.subprocess_runner import SubprocessRunner
 
+log = logging.getLogger(__name__)
 _POST_ID = re.compile(r"/(?:video|photo)/(\d{6,25})(?:/|$)")
 GD_OPTIONS = {"audio": "false", "covers": "false", "subtitles": "false"}
 _FALLBACK_CODES = frozenset({ErrorCode.EXTRACTOR_CHANGED, ErrorCode.UNSUPPORTED_POST})
 _ALTERNATE_VIDEO_MAX_BYTES = 32_000_000
+# The MP4 header of a TikTok video is under 1 KiB per second of video, so this covers about five minutes.
+_ALTERNATE_HEAD_BYTES = 256 << 10
+_ALTERNATE_HEAD_SECONDS = 5.0
+# TikTok's playable streams carry HE-AAC audio of up to ~97 kbps; an alternate above this beats all of them.
+_ALTERNATE_LIKELY_BETTER_BPS = 110_000
+
+
+@dataclasses.dataclass(frozen=True)
+class _Alternate:
+    """What is known about TikTok's alternate (`downloadAddr`) file while the chosen stream downloads."""
+
+    reachable: bool  # False: it could not be fetched, so there is nothing to try again
+    audio: AudioProbeInfo | None = None  # read from the file's first bytes; None: only the whole file can tell
+    path: Path | None = None  # the whole file, when its audio already looked worth having
 
 
 class _FastVideoFallback(Exception):
@@ -371,9 +388,7 @@ class TikTokAdapter:
     ) -> FetchOutcome:
         item = found.manifest.items[0]
         alternate_path = workspace / "tiktok-audio-alternate.mp4"
-        alt_task = self._start_alternate_audio_download(
-            found, item.candidate_formats, alternate_path, workspace, deadline
-        )
+        alt_task = self._start_alternate_audio_check(found, item.candidate_formats, alternate_path, workspace, deadline)
         try:
             path, choice, processing, note, probed = await fetch_ytdlp_video(
                 (ctx or self.ctx).for_download(request),
@@ -416,20 +431,24 @@ class TikTokAdapter:
         )
         return FetchOutcome(items=[fetched], expected_count=1, count_verified=True)
 
-    def _start_alternate_audio_download(
+    def _start_alternate_audio_check(
         self,
         found: Discovered,
         formats: list,
         alternate_path: Path,
         workspace: Path,
         deadline: Deadline,
-    ) -> asyncio.Task[Path | None] | None:
-        """Speculatively overlap TikTok `downloadAddr` fetch with the primary video when workspace budget allows."""
+    ) -> asyncio.Task[_Alternate] | None:
+        """Look at TikTok's `downloadAddr` file while the chosen stream downloads.
+
+        Most alternates carry worse audio than the chosen stream, so fetching the whole file only to
+        discard it doubled the download. Its first bytes hold the MP4 header, which states the audio
+        codec and bitrate exactly as the whole file does: read those first. The whole file is fetched
+        right away only when that audio beats anything TikTok plays; otherwise the decision waits for
+        the chosen stream's own audio and usually needs no second download at all.
+        """
         source, downloader = found.tiktok_download_source, self.ctx.downloader
         if source is None or downloader is None or deadline.expired():
-            return None
-        max_temp = self.ctx.max_temp_bytes
-        if max_temp is not None and max_temp < _ALTERNATE_VIDEO_MAX_BYTES * 4:
             return None
         try:
             top = select_format(formats)
@@ -438,20 +457,46 @@ class TikTokAdapter:
         top_src = found.yt_sources.get(top.video.format_id) if top.video else None
         if top_src is not None and top_src.url == source.url:
             return None
+        runner = self.ctx.runner or SubprocessRunner()
+        max_temp = self.ctx.max_temp_bytes
+        may_prefetch = max_temp is None or max_temp >= _ALTERNATE_VIDEO_MAX_BYTES * 4
+        head_path = alternate_path.with_name("tiktok-audio-alternate-head.mp4")
 
-        async def _run() -> Path | None:
+        async def _run() -> _Alternate:
             budget = Deadline(min(12.0, deadline.remaining()))
             try:
                 async with asyncio.timeout(budget.total):
+                    head = await downloader.read_head(
+                        source.url,
+                        budget,
+                        headers=source.headers,
+                        max_bytes=_ALTERNATE_HEAD_BYTES,
+                        timeout=_ALTERNATE_HEAD_SECONDS,
+                    )
+                    if head is None:
+                        return _Alternate(reachable=False)
+                    await asyncio.to_thread(head_path.write_bytes, head[0])
+                    try:
+                        audio = await probe_audio_file(
+                            head_path, runner=runner, allow_video=True, timeout=budget.cap(3.0)
+                        )
+                    except BotError:
+                        return _Alternate(reachable=True)  # e.g. a header longer than the head
+                    likely_better = audio.codec == "aac" and (audio.bit_rate or 0) >= _ALTERNATE_LIKELY_BETTER_BPS
+                    if not (likely_better and may_prefetch):
+                        return _Alternate(True, audio)
                     files = await downloader.download_many(
                         [DirectTarget(0, source.url, alternate_path, source.headers)],
                         workspace,
                         budget,
                         max_file_bytes=_ALTERNATE_VIDEO_MAX_BYTES,
                     )
-                    return files[0]
+                    return _Alternate(True, audio, files[0])
             except (BotError, DirectDownloadUnavailable, FileTooLargeDirect, OSError, TimeoutError):
-                return None
+                return _Alternate(reachable=False)
+            finally:
+                with contextlib.suppress(OSError):
+                    head_path.unlink(missing_ok=True)
 
         return asyncio.create_task(_run())
 
@@ -463,7 +508,7 @@ class TikTokAdapter:
         workspace: Path,
         deadline: Deadline,
         *,
-        alt_task: asyncio.Task[Path | None] | None = None,
+        alt_task: asyncio.Task[_Alternate] | None = None,
         alt_path: Path | None = None,
         probed: ProbeInfo | None = None,
     ) -> tuple[Path | None, ProbeInfo | None]:
@@ -487,19 +532,21 @@ class TikTokAdapter:
         try:
             async with asyncio.timeout(budget.total):
                 probe_coro = probe_video_and_audio(path, runner=runner, timeout=budget.cap(3.0), compute_hash=True)
-                attempted_alt = alt_task is not None
+                known: _Alternate | None = None
                 if alt_task is not None:
-                    (orig_video, original), prefetched_alt = await asyncio.gather(probe_coro, alt_task)
+                    (orig_video, original), known = await asyncio.gather(probe_coro, alt_task)
                     alt_task = None
                 else:
                     orig_video, original = await probe_coro
-                    prefetched_alt = None
                 final_probe = orig_video
                 if original is None or not original.bit_rate:
                     return None, final_probe
+                if known is not None and (
+                    not known.reachable or (known.audio is not None and audio_cannot_be_better(known.audio, original))
+                ):
+                    return None, final_probe  # ruled out by its header: the file itself is never fetched
+                prefetched_alt = known.path if known is not None else None
                 if prefetched_alt is None:
-                    if attempted_alt:
-                        return None, final_probe
                     max_download = _ALTERNATE_VIDEO_MAX_BYTES
                     if max_temp is not None:
                         used = await asyncio.to_thread(WorkspaceManager.tree_size, workspace)
@@ -531,6 +578,13 @@ class TikTokAdapter:
                     max_dir_bytes=max_temp,
                     original_video=orig_video,
                     compute_hash=True,
+                )
+                log_event(
+                    log,
+                    logging.INFO,
+                    "tiktok alternate audio fetched",
+                    used=upgraded is not None,
+                    prefetched=prefetched_alt is not None,
                 )
                 if upgraded is not None:
                     better, final_probe = upgraded

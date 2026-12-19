@@ -15,6 +15,21 @@ from app.services.subprocess_runner import ProcessRunner, sanitized_env
 
 _SYNC_TOLERANCE = 0.08  # seconds; allows an AAC packet at either end without accepting a shifted track
 _SAMPLE_RATE = 4_000
+_BITRATE_GAIN = 1.1  # the other track must carry over 10% more bits to be worth swapping in
+
+
+def audio_cannot_be_better(alternate: AudioProbeInfo, original: AudioProbeInfo) -> bool:
+    """True when the alternate track is ruled out by its codec or bitrate alone.
+
+    Both facts are stated in the MP4 header, so they read the same from the first bytes of the file as
+    from the whole file: a caller can ask this before downloading the rest.
+    """
+    return (
+        alternate.codec != "aac"
+        or not alternate.bit_rate
+        or not original.bit_rate
+        or alternate.bit_rate <= original.bit_rate * _BITRATE_GAIN
+    )
 
 
 async def _audio_sample(
@@ -142,9 +157,7 @@ async def copy_better_tiktok_audio_with_probe(
         return None
     alt = await probe_audio_file(alternate, runner=runner, allow_video=True, timeout=deadline.cap(3.0))
     if (
-        alt.codec != "aac"
-        or not alt.bit_rate
-        or alt.bit_rate <= original_audio.bit_rate * 1.1
+        audio_cannot_be_better(alt, original_audio)
         or (alt.channels or 0) < (original_audio.channels or 0)
         or (alt.sample_rate or 0) < (original_audio.sample_rate or 0)
         or alt.start_seconds is None
@@ -184,7 +197,7 @@ async def copy_better_tiktok_audio_with_probe(
         or output.start_seconds is None
         or abs(output.start_seconds - original_audio.start_seconds) > _SYNC_TOLERANCE
         or not output.bit_rate
-        or output.bit_rate <= original_audio.bit_rate * 1.1
+        or output.bit_rate <= original_audio.bit_rate * _BITRATE_GAIN
         or (max_file_bytes is not None and after.size_bytes > max_file_bytes)
     ):
         return None
