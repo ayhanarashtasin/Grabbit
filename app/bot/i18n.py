@@ -1412,6 +1412,134 @@ LOCALES: dict[str, dict[str, str]] = {
     code: dict(zip(_KEYS, row, strict=True)) for code, row in _ROWS.items()
 }
 
+_EXTRA_BURST_DAILY: dict[str, tuple[str, str]] = {
+    "en": (
+        "You're sending links fast — I've queued them and will send the rest over the next few minutes.",
+        "You've reached today's limit ({limit} links). Please try again tomorrow.",
+    ),
+    "ru": (
+        "Вы отправляете ссылки слишком быстро — я поставил их в очередь и пришлю остальные в ближайшие минуты.",
+        "Достигнут дневной лимит ({limit} ссылок). Попробуйте завтра.",
+    ),
+    "es": (
+        "Estás enviando enlaces muy rápido: los he puesto en cola y te enviaré el resto en unos minutos.",
+        "Has alcanzado el límite diario ({limit} enlaces). Inténtalo mañana.",
+    ),
+    "pt": (
+        "Você está enviando links rápido — coloquei todos na fila e envio o restante nos próximos minutos.",
+        "Você atingiu o limite diário ({limit} links). Tente novamente amanhã.",
+    ),
+    "it": (
+        "Stai inviando link velocemente: li ho messi in coda e ti invierò il resto tra pochi minuti.",
+        "Hai raggiunto il limite giornaliero ({limit} link). Riprova domani.",
+    ),
+    "fr": (
+        "Vous envoyez des liens rapidement — ils sont en file d'attente et arriveront dans quelques minutes.",
+        "Vous avez atteint la limite quotidienne ({limit} liens). Réessayez demain.",
+    ),
+    "de": (
+        "Du sendest Links sehr schnell — sie sind in der Warteschlange und kommen in den nächsten Minuten.",
+        "Du hast das Tageslimit ({limit} Links) erreicht. Bitte versuche es morgen erneut.",
+    ),
+    "pl": (
+        "Wysyłasz linki szybko — dodałem je do kolejki i wyślę resztę w ciągu kilku minut.",
+        "Osiągnięto dzienny limit ({limit} linków). Spróbuj jutro.",
+    ),
+    "ar": (
+        "أنت ترسل الروابط بسرعة — تمت إضافتها إلى قائمة الانتظار وسأرسل البقية خلال دقائق قليلة.",
+        "لقد وصلت إلى الحد اليومي ({limit} رابطًا). حاول غدًا.",
+    ),
+    "fa": (
+        "لینک‌ها را سریع می‌فرستید — در صف قرار گرفتند و بقیه تا چند دقیقه دیگر ارسال می‌شوند.",
+        "به سقف روزانه ({limit} لینک) رسیده‌اید. فردا دوباره تلاش کنید.",
+    ),
+    "uk": (
+        "Ви надсилаєте посилання занадто швидко — я додав їх у чергу та надішлю решту за кілька хвилин.",
+        "Досягнуто денний ліміт ({limit} посилань). Спробуйте завтра.",
+    ),
+    "be": (
+        "Вы дасылаеце спасылкі хутка — я дадаў іх у чаргу і дашлю астатнія праз некалькі хвілін.",
+        "Дасягнуты дзённы ліміт ({limit} спасылак). Паспрабуйце заўтра.",
+    ),
+    "hi": (
+        "आप लिंक तेज़ी से भेज रहे हैं — उन्हें कतार में जोड़ दिया गया है और बाकी कुछ ही मिनटों में भेज दिए जाएँगे।",
+        "आज की सीमा ({limit} लिंक) पूरी हो गई है। कृपया कल फिर प्रयास करें।",
+    ),
+    "hu": (
+        "Gyorsan küldöd a linkeket — sorba állítottam őket, és pár percen belül elküldöm a többit.",
+        "Elérted a napi limitet ({limit} link). Próbáld újra holnap.",
+    ),
+    "kk": (
+        "Сілтемелерді жылдам жіберіп жатырсыз — олар кезекке қойылды, қалғандарын бірнеше минутта жіберемін.",
+        "Күндік шекке ({limit} сілтеме) жеттіңіз. Ертең қайталап көріңіз.",
+    ),
+    "uz": (
+        "Havolalarni tez yuboryapsiz — ular navbatga qo‘yildi va qolganlari bir necha daqiqada yuboriladi.",
+        "Kunlik limitga ({limit} havola) yetdingiz. Ertaga qayta urinib ko‘ring.",
+    ),
+    "zh-hans": (
+        "你发送链接很快 — 我已将它们加入队列，其余内容会在几分钟内陆续发送。",
+        "已达到今日上限（{limit} 个链接），请明天再试。",
+    ),
+    "zh-hant": (
+        "你傳送連結很快 — 已加入佇列，其餘內容會在幾分鐘內陸續傳送。",
+        "已達到今日上限（{limit} 個連結），請明天再試。",
+    ),
+    "ja": (
+        "リンクの送信が集中しているためキューに追加しました。残りは数分以内にお送りします。",
+        "本日の上限（{limit}件）に達しました。明日もう一度お試しください。",
+    ),
+    "ko": (
+        "링크를 빠르게 보내고 있어 대기열에 추가했습니다. 나머지는 몇 분 안에 보내드릴게요.",
+        "일일 한도({limit}개)에 도달했습니다. 내일 다시 시도해 주세요.",
+    ),
+    "bg": (
+        "Изпращате линкове бързо — добавени са в опашката и ще изпратя останалите до няколко минути.",
+        "Достигнахте дневния лимит ({limit} линка). Опитайте утре.",
+    ),
+    "sr": (
+        "Brzo šaljete linkove — stavljeni su u red i poslaću ostale za nekoliko minuta.",
+        "Dostigli ste dnevni limit ({limit} linkova). Pokušajte sutra.",
+    ),
+    "tr": (
+        "Bağlantıları hızlı gönderiyorsunuz — sıraya aldım, kalanları birkaç dakika içinde göndereceğim.",
+        "Günlük limite ({limit} bağlantı) ulaştınız. Lütfen yarın tekrar deneyin.",
+    ),
+    "ur": (
+        "آپ تیزی سے لنکس بھیج رہے ہیں — انہیں قطار میں لگا دیا گیا ہے اور باقی چند منٹوں میں بھیج دیے جائیں گے۔",
+        "آج کی حد ({limit} لنکس) پوری ہو گئی ہے۔ کل دوبارہ کوشش کریں۔",
+    ),
+    "he": (
+        "אתה שולח קישורים מהר — הכנסתי אותם לתור ואשלח את השאר תוך כמה דקות.",
+        "הגעת למגבלה היומית ({limit} קישורים). נסה שוב מחר.",
+    ),
+    "fil": (
+        "Mabilis mong ipinapadala ang mga link — nakapila na sila at ipapadala ko ang natitira sa ilang minuto.",
+        "Naabot mo na ang limitasyon ngayong araw ({limit} link). Subukan muli bukas.",
+    ),
+    "id": (
+        "Kamu mengirim tautan dengan cepat — sudah masuk antrean dan sisanya akan dikirim dalam beberapa menit.",
+        "Batas harian ({limit} tautan) telah tercapai. Silakan coba lagi besok.",
+    ),
+    "vi": (
+        "Bạn đang gửi liên kết khá nhanh — tôi đã xếp vào hàng chờ và sẽ gửi phần còn lại trong vài phút.",
+        "Bạn đã đạt giới hạn hôm nay ({limit} liên kết). Vui lòng thử lại vào ngày mai.",
+    ),
+    "nl": (
+        "Je stuurt links snel — ze staan in de wachtrij en de rest volgt binnen enkele minuten.",
+        "Je hebt de daglimiet ({limit} links) bereikt. Probeer het morgen opnieuw.",
+    ),
+    "th": (
+        "คุณส่งลิงก์เร็วมาก — เพิ่มเข้าคิวแล้ว และจะส่งที่เหลือให้ภายในไม่กี่นาที",
+        "ถึงขีดจำกัดวันนี้แล้ว ({limit} ลิงก์) กรุณาลองใหม่พรุ่งนี้",
+    ),
+}
+
+for _code, (_burst, _daily) in _EXTRA_BURST_DAILY.items():
+    LOCALES[_code]["burst_queued"] = _burst
+    LOCALES[_code]["daily_limit"] = _daily
+assert set(_EXTRA_BURST_DAILY) == SUPPORTED_LANGS
+
 
 def t(lang: str | None, key: str) -> str:
     """Return the localized string for `lang`, falling back to English."""

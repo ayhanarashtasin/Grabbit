@@ -158,11 +158,31 @@ class JobQueue:
                     return True
         return False
 
+    def _has_active_url(self, owner_id: int, chat_id: int, extraction_url: str) -> bool:
+        for pool in (self._owner_running.get(owner_id, {}), self._owner_waiting.get(owner_id, {})):
+            for handle in pool.values():
+                if (
+                    not handle.job.caption_only
+                    and not handle.job.audio_only
+                    and handle.job.parent_job_id is None
+                    and handle.job.chat_id == chat_id
+                    and handle.request.extraction_url == extraction_url
+                ):
+                    return True
+        return False
+
     # ------------------------------------------------------------------ submit / cancel
     async def submit(self, job: JobRecord, request: ExtractionRequest, validated: ValidatedUrl) -> SubmitResult:
         if job.caption_only and job.parent_job_id is not None:
             if self._has_active_caption_for_parent(job.owner_id, job.parent_job_id):
                 return SubmitResult(SubmitStatus.DUPLICATE)
+        if (
+            not job.caption_only
+            and not job.audio_only
+            and job.parent_job_id is None
+            and self._has_active_url(job.owner_id, job.chat_id, request.extraction_url)
+        ):
+            return SubmitResult(SubmitStatus.DUPLICATE)
         if len(self._waiting) + self._pending_reservations >= self._max_queue:
             return SubmitResult(SubmitStatus.QUEUE_FULL)
         if self._owner_waiting_count(job.owner_id) >= self._max_queued_per_user:

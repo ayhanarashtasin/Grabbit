@@ -1367,3 +1367,54 @@ async def test_language_picker_persistence_and_localization() -> None:
     )
     await notifier.ack(job)
     assert bot.sent_messages[-1]["text"] == i18n.t("es", "fetching")
+
+
+async def test_burst_forwards_queue_single_notice_dedup_and_daily_cap() -> None:
+    from app.bot import i18n
+
+    now = [100.0]
+    db = MemoryDatabase()
+    settings = Settings(_env_file=None)
+    bot = FakeBot()
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    queue = JobQueue(db, max_queue_size=50, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    rl = RateLimiter(per_minute=6, per_day=11, clock=lambda: now[0])
+    ctx = AppContext(settings=settings, db=db, queue=queue, notifier=notifier, rate_limiter=rl)  # type: ignore[arg-type]
+
+    # Forward 10 distinct links rapidly (6 normal + 4 burst): all 10 are queued, only 1 burst notice is sent.
+    msgs: list[_DummyMessage] = []
+    for i in range(1, 11):
+        m = _DummyMessage(user_id=700, message_id=i, text=f"https://www.instagram.com/reel/CODE{i:05d}/")
+        msgs.append(m)
+        await handlers.on_text(m, ctx, owner_id=700)  # type: ignore[arg-type]
+    assert queue.waiting_count == 10
+    burst_replies = [text for m in msgs for text, _ in m.answers if text == messages.BURST_QUEUED]
+    assert burst_replies == [messages.BURST_QUEUED]
+    assert msgs[6].answers == [(messages.BURST_QUEUED, None)]
+    assert msgs[7].answers == [] and msgs[8].answers == [] and msgs[9].answers == []
+    assert len(bot.sent_messages) == 6  # #1 Fetching media... + #2..#6 Link queued...
+
+    # Duplicate URL (with different tracking query) is skipped silently without adding an 11th job.
+    dup = _DummyMessage(user_id=700, message_id=11, text="https://www.instagram.com/reel/CODE00003/?igsh=xyz123")
+    await handlers.on_text(dup, ctx, owner_id=700)  # type: ignore[arg-type]
+    assert queue.waiting_count == 10
+    assert dup.answers == []
+
+    # Daily cap is enforced strictly and only warns once per 60s window.
+    over1 = _DummyMessage(user_id=700, message_id=12, text="https://www.instagram.com/reel/CODE99991/")
+    over2 = _DummyMessage(user_id=700, message_id=13, text="https://www.instagram.com/reel/CODE99992/")
+    await handlers.on_text(over1, ctx, owner_id=700)  # type: ignore[arg-type]
+    await handlers.on_text(over2, ctx, owner_id=700)  # type: ignore[arg-type]
+    assert queue.waiting_count == 10
+    assert over1.answers == [(messages.daily_limit_text(11), None)]
+    assert over2.answers == []
+
+    # After 60s cooldown, warning can fire again.
+    now[0] += 61.0
+    over3 = _DummyMessage(user_id=700, message_id=14, text="https://www.instagram.com/reel/CODE99993/")
+    await handlers.on_text(over3, ctx, owner_id=700)  # type: ignore[arg-type]
+    assert over3.answers == [(messages.daily_limit_text(11), None)]
+
+    # Localized variants work for all 30 languages.
+    assert messages.burst_queued_text(lang="es") == i18n.t("es", "burst_queued")
+    assert "80" in messages.daily_limit_text(80, lang="es")

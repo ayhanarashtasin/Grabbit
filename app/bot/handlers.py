@@ -103,13 +103,15 @@ async def cmd_audio(
     if len(urls) != 1:
         await message.answer(messages.tr(lang, "audio_usage", messages.AUDIO_USAGE))
         return
+    in_burst = False
     if not is_admin:
-        allowed, retry_after = ctx.rate_limiter.check(owner_id)
+        allowed, in_burst, retry_after = ctx.rate_limiter.check_or_defer(owner_id)
         if not allowed:
-            await message.reply(messages.rate_limited_text(retry_after))
-            log_event(log, logging.INFO, "user rate limited", user_id=owner_id, retry_after=retry_after)
+            if ctx.rate_limiter.should_notify(owner_id, f"daily:{message.chat.id}"):
+                await message.reply(messages.daily_limit_text(ctx.rate_limiter.per_day, lang=lang))
+            log_event(log, logging.INFO, "user daily limit reached", user_id=owner_id, retry_after=retry_after)
             return
-    await _submit_link(message, ctx, owner_id, urls[0], audio_only=True, lang=lang)
+    await _submit_link(message, ctx, owner_id, urls[0], audio_only=True, in_burst=in_burst, lang=lang)
 
 
 async def cmd_cancel(message: Message, ctx: AppContext, owner_id: int, lang: str | None = None) -> None:
@@ -211,18 +213,26 @@ async def on_text(
         if not validated_urls:
             return
         urls = [v.original_url for v in validated_urls]
+    in_burst = False
     if not is_admin:
         cost = 1 if len(urls) > MAX_BATCH_LINKS else len(urls)
-        allowed, retry_after = ctx.rate_limiter.check(owner_id, cost=cost)
+        allowed, in_burst, retry_after = ctx.rate_limiter.check_or_defer(owner_id, cost=cost)
         if not allowed:
-            await message.reply(messages.rate_limited_text(retry_after))
-            log_event(log, logging.INFO, "user rate limited", user_id=owner_id, retry_after=retry_after)
+            if ctx.rate_limiter.should_notify(owner_id, f"daily:{message.chat.id}"):
+                await message.reply(messages.daily_limit_text(ctx.rate_limiter.per_day, lang=lang))
+            log_event(log, logging.INFO, "user daily limit reached", user_id=owner_id, retry_after=retry_after)
             return
     if len(urls) > 1:
         await _submit_batch(message, ctx, owner_id, urls, prevalidated=validated_urls, lang=lang)
         return
     await _submit_link(
-        message, ctx, owner_id, urls[0], validated=validated_urls[0] if validated_urls else None, lang=lang
+        message,
+        ctx,
+        owner_id,
+        urls[0],
+        validated=validated_urls[0] if validated_urls else None,
+        in_burst=in_burst,
+        lang=lang,
     )
 
 
@@ -234,6 +244,7 @@ async def _submit_link(
     *,
     audio_only: bool = False,
     validated: ValidatedUrl | None = None,
+    in_burst: bool = False,
     lang: str | None = None,
 ) -> None:
     validated = validated or validate_url(url, extra_hosts=ctx.extra_hosts)
@@ -254,7 +265,11 @@ async def _submit_link(
     )
     if result.status is SubmitStatus.ACCEPTED and result.handle is not None:
         if result.waiting:
-            await ctx.notifier.status(result.handle.job, messages.LINK_QUEUED)
+            if in_burst:
+                if ctx.rate_limiter.should_notify(owner_id, f"burst:{message.chat.id}"):
+                    await message.reply(messages.burst_queued_text(lang=lang))
+            else:
+                await ctx.notifier.status(result.handle.job, messages.LINK_QUEUED)
         else:
             await ctx.notifier.ack(result.handle.job)
         log_event(
@@ -269,9 +284,11 @@ async def _submit_link(
     elif result.status is SubmitStatus.DUPLICATE:
         log_event(log, logging.INFO, "duplicate telegram event ignored", message_id=message.message_id)
     elif result.status is SubmitStatus.USER_BUSY:
-        await message.reply(messages.tr(lang, "already_running", messages.ALREADY_RUNNING))
+        if ctx.rate_limiter.should_notify(owner_id, f"busy:{message.chat.id}"):
+            await message.reply(messages.tr(lang, "already_running", messages.ALREADY_RUNNING))
     elif result.status is SubmitStatus.QUEUE_FULL:
-        await message.reply(messages.tr(lang, "queue_full", messages.QUEUE_FULL))
+        if ctx.rate_limiter.should_notify(owner_id, f"full:{message.chat.id}"):
+            await message.reply(messages.tr(lang, "queue_full", messages.QUEUE_FULL))
 
 
 async def _submit_batch(
@@ -318,9 +335,11 @@ async def _submit_batch(
         log_event(log, logging.INFO, "link batch accepted", queued=len(links), skipped=len(skipped), mode=mode.value)
         await message.reply(messages.batch_receipt(queued=len(links), total=total, skipped=skipped))
     elif result.status is SubmitStatus.USER_BUSY:
-        await message.reply(messages.tr(lang, "already_running", messages.ALREADY_RUNNING))
+        if ctx.rate_limiter.should_notify(owner_id, f"busy:{message.chat.id}"):
+            await message.reply(messages.tr(lang, "already_running", messages.ALREADY_RUNNING))
     elif result.status is SubmitStatus.QUEUE_FULL:
-        await message.reply(messages.tr(lang, "queue_full", messages.QUEUE_FULL))
+        if ctx.rate_limiter.should_notify(owner_id, f"full:{message.chat.id}"):
+            await message.reply(messages.tr(lang, "queue_full", messages.QUEUE_FULL))
 
 
 async def on_other(message: Message, lang: str | None = None) -> None:

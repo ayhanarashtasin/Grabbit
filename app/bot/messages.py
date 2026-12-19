@@ -16,6 +16,7 @@ FETCHING = "Fetching media..."
 FETCHING_AUDIO = "Extracting audio..."
 FETCHING_CAPTION = "Fetching the X caption image..."
 LINK_QUEUED = "Link queued. I'll send the result when it's ready."
+BURST_QUEUED = "You're sending links fast — I've queued them and will send the rest over the next few minutes."
 SENDING = "Sending..."
 AUDIO_USAGE = "Send /audio followed by one TikTok, Instagram, or X video link."
 
@@ -361,6 +362,15 @@ def final_text(r: FinalReport, *, lang: str | None = None) -> str | None:
 # --------------------------------------------------------------------------------------
 # Rate limiting & admin status (plain text only)
 # --------------------------------------------------------------------------------------
+def burst_queued_text(*, lang: str | None = None) -> str:
+    return tr(lang, "burst_queued", BURST_QUEUED)
+
+
+def daily_limit_text(limit: int, *, lang: str | None = None) -> str:
+    template = tr(lang, "daily_limit", "You've reached today's limit ({limit} links). Please try again tomorrow.")
+    return template.format(limit=limit)
+
+
 def rate_limited_text(retry_after: int) -> str:
     if retry_after >= 60:
         minutes = max(1, math.ceil(retry_after / 60))
