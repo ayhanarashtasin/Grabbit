@@ -26,7 +26,9 @@ from typing import Any, cast
 
 from app.core.contracts import (
     Access,
+    DeliveryMode,
     ExtractionRequest,
+    FormatDescriptor,
     ItemDescriptor,
     ItemFailure,
     ItemKind,
@@ -54,10 +56,11 @@ from app.extractors.base import (
     manifest_items,
 )
 from app.extractors.direct_download import DirectDownloadUnavailable, DirectTarget, FileTooLargeDirect
-from app.extractors.fast_api import INSTAGRAM_REFERER
+from app.extractors.fast_api import INSTAGRAM_REFERER, FastInstagramItem
 from app.extractors.gallerydl_runner import GalleryDlRunner
 from app.extractors.ytdlp_runner import YtFormatSource
-from app.media.quality import is_native_video, select_format
+from app.media.probe import mp4_video_track
+from app.media.quality import _codec_family, is_native_video, native_video_codecs, select_format
 from app.services.cleanup import WorkspaceManager
 
 _POST_CODE = re.compile(r"/(?:p|reel|reels|tv)/(?P<code>[A-Za-z0-9_\-]+)/?$")
@@ -70,6 +73,9 @@ _CAROUSEL_VIDEO_CONCURRENCY = 2
 _CAROUSEL_OMISSION_CODES = frozenset(
     {ErrorCode.NOT_FOUND_OR_EXPIRED, ErrorCode.EXTRACTOR_CHANGED, ErrorCode.FILE_TOO_LARGE}
 )
+# The progressive MP4's sample description sits in its first kilobyte; 32 KiB leaves room for odd layouts.
+_PROGRESSIVE_HEAD_BYTES = 32 << 10
+_PROGRESSIVE_CODECS = {"avc1": "avc1", "avc3": "avc1", "hvc1": "hvc1", "hev1": "hvc1", "vp09": "vp09", "av01": "av01"}
 
 
 class _FastInstagramVideoFallback(Exception):
@@ -141,7 +147,9 @@ class InstagramAdapter:
             else:
                 found = None
                 if self.ctx.fast_api is not None:
-                    found = await self._discover_fast_instagram(code, deadline, expect_video=False)
+                    found = await self._discover_fast_instagram(
+                        code, deadline, expect_video=False, media_mode=request.delivery_mode is DeliveryMode.MEDIA
+                    )
                 if found is None:
                     found = await self._discover_post(request, code, workspace, deadline, expect_video=False)
         self.cache.put(request.job_id, found)
@@ -162,7 +170,9 @@ class InstagramAdapter:
         preview_err: BotError | None = None
         if self.ctx.fast_api is not None:
             try:
-                fast_found = await self._discover_fast_instagram(code, deadline, expect_video=True)
+                fast_found = await self._discover_fast_instagram(
+                    code, deadline, expect_video=True, media_mode=request.delivery_mode is DeliveryMode.MEDIA
+                )
             except BotError as err:
                 if err.code is ErrorCode.EXTRACTOR_CHANGED and err.reason == "preview_only":
                     preview_err = err
@@ -180,7 +190,64 @@ class InstagramAdapter:
                 raise preview_err from None
         return await self._discover_post(request, code, workspace, deadline, expect_video=True)
 
-    async def _discover_fast_instagram(self, code: str, deadline: Deadline, *, expect_video: bool) -> Discovered | None:
+    async def _size_progressive(self, item: FastInstagramItem, deadline: Deadline) -> list[FormatDescriptor]:
+        """Give Instagram's ready-made progressive MP4 its real resolution so that it can be ranked.
+
+        The page does not say how large that file is, so it ranked below every DASH track - including a VP9
+        track of the SAME resolution, which Media mode then has to re-encode to H.264: slow on a CPU, and a
+        second lossy generation. The file's first bytes state its size; with it, an equal-resolution H.264
+        file wins on compatibility, as the ranking intends (resolution, then compatibility, then bitrate).
+
+        Nothing changes unless the current pick needs re-encoding, and the file is only described when it
+        cannot cost quality: never when a DASH track it would outrank carries more bits than it does.
+        """
+        formats = list(item.formats)
+        downloader = self.ctx.downloader
+        blind = [f for f in formats if f.has_video and f.has_audio and not (f.width and f.height)]
+        if downloader is None or len(blind) != 1:
+            return formats
+        progressive = blind[0]
+        try:
+            top = select_format(formats).video
+        except BotError:
+            return formats
+        if (
+            top is None
+            or top is progressive
+            or _codec_family(top.vcodec) in native_video_codecs(native_hevc=self.ctx.native_hevc)
+        ):
+            return formats  # the pick already plays as it is: leave the ranking alone
+        source = item.sources.get(progressive.format_id)
+        if source is None or not source.url.startswith("https://"):
+            return formats
+        try:
+            head = await downloader.read_head(
+                source.url, deadline, headers=source.headers, max_bytes=_PROGRESSIVE_HEAD_BYTES
+            )
+        except BotError:
+            return formats  # an optional look must never be what fails the post
+        track = mp4_video_track(head[0]) if head is not None else None
+        codec = _PROGRESSIVE_CODECS.get(track[2]) if track is not None else None
+        if head is None or track is None or codec is None:
+            return formats
+        width, height, _fourcc = track
+        size = head[1]
+        tbr = round(size * 8 / 1000 / item.duration, 3) if (size and item.duration) else None
+        outranked = [
+            f.tbr or 0.0
+            for f in formats
+            if f.has_video and not f.has_audio and (f.width or 0) * (f.height or 0) <= width * height
+        ]
+        if outranked and max(outranked) > (tbr or 0.0):
+            return formats
+        described = progressive.model_copy(
+            update={"width": width, "height": height, "vcodec": codec, "filesize": size, "tbr": tbr}
+        )
+        return [described if f is progressive else f for f in formats]
+
+    async def _discover_fast_instagram(
+        self, code: str, deadline: Deadline, *, expect_video: bool, media_mode: bool = False
+    ) -> Discovered | None:
         assert self.ctx.fast_api is not None
         fast = await self.ctx.fast_api.discover_instagram(code, deadline)
         if fast is None:
@@ -189,6 +256,16 @@ class InstagramAdapter:
         check_item_limit(max(len(fast.items), declared), self.ctx.max_items)
         if expect_video and not any(item.kind is ItemKind.VIDEO for item in fast.items):
             raise BotError(ErrorCode.EXTRACTOR_CHANGED, "reel resolved to a photo only", reason="preview_only")
+
+        # Original mode keeps the source tracks untouched, so only Media mode has a re-encode to avoid.
+        videos = [item for item in fast.items if item.kind is ItemKind.VIDEO] if media_mode else []
+        sized = dict(
+            zip(
+                (item.num for item in videos),
+                await asyncio.gather(*(self._size_progressive(item, deadline) for item in videos)),
+                strict=True,
+            )
+        )
 
         descriptors: list[ItemDescriptor] = []
         nums: dict[int, int] = {}
@@ -214,7 +291,7 @@ class InstagramAdapter:
                 )
                 continue
 
-            formats = list(item.formats)
+            formats = sized.get(item.num) or list(item.formats)
             try:
                 choice = select_format(formats)
             except BotError:

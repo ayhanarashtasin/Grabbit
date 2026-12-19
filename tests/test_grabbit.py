@@ -638,6 +638,144 @@ def test_fast_tiktok_and_instagram_parsers() -> None:
     assert any(f.has_video for f in ig.items[1].formats) and any(f.has_audio for f in ig.items[1].formats)
 
 
+def _mp4_head(width: int, height: int, fourcc: bytes = b"avc1", *, sideways: bool = False, audio_first: bool = False):
+    """The start of a fast-start MP4: `ftyp`, then `moov` whose tracks keep their sample tables at the end."""
+
+    def box(kind: bytes, body: bytes) -> bytes:
+        return (8 + len(body)).to_bytes(4, "big") + kind + body
+
+    one, zero, turn = (0x10000).to_bytes(4, "big"), bytes(4), (-0x10000).to_bytes(4, "big", signed=True)
+    rotation = zero + one + zero + turn + zero + zero if sideways else one + zero + zero + zero + one + zero
+    tkhd = box(b"tkhd", bytes(40) + rotation + zero + zero + (0x40000000).to_bytes(4, "big") + bytes(8))
+
+    def trak(handler: bytes, entry: bytes) -> bytes:
+        stbl = box(b"stbl", box(b"stsd", bytes(4) + (1).to_bytes(4, "big") + entry) + box(b"stsz", bytes(4000)))
+        hdlr = box(b"hdlr", bytes(8) + handler + bytes(13))
+        return box(b"trak", tkhd + box(b"mdia", box(b"mdhd", bytes(24)) + hdlr + box(b"minf", stbl)))
+
+    video = (86).to_bytes(4, "big") + fourcc + bytes(24) + width.to_bytes(2, "big") + height.to_bytes(2, "big")
+    tracks = [trak(b"soun", (36).to_bytes(4, "big") + b"mp4a" + bytes(28))] if audio_first else []
+    tracks.append(trak(b"vide", video + bytes(50)))
+    return box(b"ftyp", b"isom" + bytes(12)) + box(b"moov", box(b"mvhd", bytes(100)) + b"".join(tracks))
+
+
+async def test_instagram_ready_made_h264_outranks_same_size_vp9(tmp_path: Path) -> None:
+    from app.core.contracts import FormatDescriptor
+    from app.core.deadline import Deadline
+    from app.extractors.base import ExtractionContext
+    from app.extractors.fast_api import FastInstagramItem, FastInstagramResult
+    from app.extractors.instagram import InstagramAdapter
+    from app.extractors.ytdlp_runner import YtFormatSource
+    from app.media.probe import mp4_video_track
+    from app.media.quality import ranked_choices
+
+    # 1. The size and codec of the video track are read from the first bytes of a fast-start MP4.
+    head = _mp4_head(720, 1280)
+    assert mp4_video_track(head) == (720, 1280, "avc1")
+    assert mp4_video_track(head[:600]) == (720, 1280, "avc1")  # sample tables cut off: still enough
+    assert mp4_video_track(_mp4_head(1280, 720, b"hvc1", sideways=True)) == (720, 1280, "hvc1")
+    assert mp4_video_track(_mp4_head(1080, 1920, b"vp09", audio_first=True)) == (1080, 1920, "vp09")
+    assert mp4_video_track(_mp4_head(1080, 1920, audio_first=True)[:2048]) is None  # video track not reached
+    for unreadable in (b"", b"\xff\xd8\xff\xe0" + bytes(64), head[:200], _mp4_head(0, 1280)):
+        assert mp4_video_track(unreadable) is None
+
+    # 2. Instagram as it answers today: VP9-only DASH tracks plus one H.264 progressive file of unstated size.
+    def dash(fid: str, width: int, height: int, kbps: float) -> FormatDescriptor:
+        return FormatDescriptor(
+            format_id=fid, has_video=True, has_audio=False, width=width, height=height, tbr=kbps, ext="mp4",
+            vcodec="vp09.00.31.08", acodec="none",
+        )  # fmt: skip
+
+    audio = FormatDescriptor(
+        format_id="dash_a", has_video=False, has_audio=True, vcodec="none", acodec="mp4a.40.5", tbr=68.0, ext="m4a"
+    )
+    progressive = FormatDescriptor(format_id="prog_101", has_video=True, has_audio=True, ext="mp4")
+    sources = {
+        fid: YtFormatSource(url=f"https://scontent.cdninstagram.com/{fid}.mp4", protocol="https", ext="mp4")
+        for fid in ("v720", "v720low", "v1080", "dash_a", "prog_101")
+    }
+
+    def reel(*tracks: FormatDescriptor) -> FastInstagramItem:
+        return FastInstagramItem(
+            num=1, kind=ItemKind.VIDEO, source_item_id="1", extension="mp4", width=720, height=1280, duration=20.0,
+            formats=(*tracks, audio, progressive), sources=sources,
+        )  # fmt: skip
+
+    class _Heads:
+        def __init__(self, data: bytes, total_bytes: int | None) -> None:
+            self.reply, self.urls = (data, total_bytes), []
+
+        async def read_head(self, url: str, deadline: Deadline, **_kwargs: Any):
+            self.urls.append(url)
+            return self.reply
+
+    class _Fast:
+        def __init__(self, item: FastInstagramItem) -> None:
+            self.item = item
+
+        async def discover_instagram(self, shortcode: str, deadline: Deadline) -> FastInstagramResult:
+            return FastInstagramResult(shortcode=shortcode, items=[self.item], expected_count=1, count_verified=True)
+
+    def adapter(item: FastInstagramItem, heads: _Heads) -> InstagramAdapter:
+        ctx = ExtractionContext(ytdlp=None, gallerydl=None, downloader=heads, fast_api=_Fast(item), native_hevc=True)  # type: ignore[arg-type]
+        return InstagramAdapter(ctx)
+
+    def request(mode: DeliveryMode, job: int) -> ExtractionRequest:
+        return ExtractionRequest(
+            job_id=f"00000000-0000-0000-0000-{job:012d}",  # type: ignore[arg-type]
+            owner_id=1, chat_id=1, origin_message_id=1, platform=Platform.INSTAGRAM, delivery_mode=mode,
+            original_url="https://www.instagram.com/reel/CAbc12345/", post_hint="reel",
+            extraction_url="https://www.instagram.com/reel/CAbc12345/",
+        )  # fmt: skip
+
+    same_size = reel(dash("v720low", 720, 1280, 900.0), dash("v720", 720, 1280, 1400.0))
+    rich = 2_100 * 1000 // 8 * 20  # a 20 s file at 2100 kbps: more bits than the 1400 kbps VP9 track
+
+    # Same resolution and not starved: the ready-made H.264 file is picked, so nothing is merged or re-encoded
+    # and Telegram may fetch it by URL.
+    heads = _Heads(head, rich)
+    media = adapter(same_size, heads)
+    manifest = await media.discover(request(DeliveryMode.MEDIA, 1), tmp_path, Deadline(5))
+    found = media.cache.peek(request(DeliveryMode.MEDIA, 1).job_id)
+    assert found is not None and heads.urls == [sources["prog_101"].url]
+    assert found.direct_telegram_ok is True and found.urls[0] == (sources["prog_101"].url, "mp4")
+    assert (manifest.items[0].width, manifest.items[0].height) == (720, 1280)
+    best = ranked_choices(manifest.items[0].candidate_formats)[0]
+    assert best.merge is False and best.video is not None and best.video.format_id == "prog_101"
+    assert (best.video.vcodec, best.video.filesize, best.video.tbr) == ("avc1", rich, 2100.0)
+
+    # Original mode has no re-encode to avoid: no extra request, the VP9 source tracks stay the pick.
+    heads = _Heads(head, rich)
+    original = adapter(same_size, heads)
+    manifest = await original.discover(request(DeliveryMode.ORIGINAL, 2), tmp_path, Deadline(5))
+    assert heads.urls == [] and ranked_choices(manifest.items[0].candidate_formats)[0].video.format_id == "v720"  # type: ignore[union-attr]
+
+    # Never at a cost in quality: a progressive file carrying fewer bits than the VP9 track keeps today's pick,
+    # and so does anything that cannot be read (no head, no stated size, an unknown codec).
+    for reply in ((head, 1_000 * 1000 // 8 * 20), (head, None), (_mp4_head(720, 1280, b"xvid"), rich), (b"junk", rich)):
+        heads = _Heads(*reply)
+        formats = await adapter(same_size, heads)._size_progressive(same_size, Deadline(5))
+        assert formats == list(same_size.formats) and len(heads.urls) == 1
+    heads.reply = None  # type: ignore[assignment]
+    assert await adapter(same_size, heads)._size_progressive(same_size, Deadline(5)) == list(same_size.formats)
+
+    # A larger VP9 track still wins on resolution; the sized H.264 file becomes the first fallback below it.
+    taller = reel(dash("v720", 720, 1280, 1400.0), dash("v1080", 1080, 1920, 2400.0))
+    order = ranked_choices(await adapter(taller, _Heads(head, rich))._size_progressive(taller, Deadline(5)))
+    assert [(c.video.format_id, c.merge) for c in order[:3]] == [  # type: ignore[union-attr]
+        ("v1080", True),
+        ("prog_101", False),
+        ("v720", True),
+    ]
+
+    # A pick that already plays natively is left alone without any request.
+    h264 = dash("v720", 720, 1280, 1400.0).model_copy(update={"vcodec": "avc1.64001f"})
+    heads = _Heads(head, rich)
+    native = reel(h264)
+    assert await adapter(native, heads)._size_progressive(native, Deadline(5)) == list(native.formats)
+    assert heads.urls == []
+
+
 # ------------------------------------------------------------------ 5. Rate Limiter & Fair Multi-Owner JobQueue
 def test_rate_limiter_minute_day_and_lru() -> None:
     now = [1000.0]

@@ -308,6 +308,50 @@ class DirectMediaDownloader:
             return None
         return total if total > 0 else None
 
+    async def read_head(
+        self,
+        url: str,
+        deadline: Deadline,
+        *,
+        headers: Mapping[str, str] | None = None,
+        max_bytes: int = 32 << 10,
+        timeout: float = 2.0,
+    ) -> tuple[bytes, int | None] | None:
+        """The first `max_bytes` of `url` plus its full byte size when the server states it: one small ranged
+        GET with the same SSRF-safe redirect validation as a download.
+
+        Returns `None` when the head cannot be had cheaply (HTTP error, a slow CDN, a non-media reply) - the
+        caller then knows nothing more than before. Policy rejections (`BotError`) propagate unchanged.
+        """
+        try:
+            async with asyncio.timeout(max(0.1, min(timeout, deadline.remaining()))):
+                _final, resp, _headers = await self._open_following_redirects(
+                    url, headers or {}, deadline, range_header=f"bytes=0-{max_bytes - 1}"
+                )
+                try:
+                    total: int | None = None
+                    if resp.status == 206:
+                        match = _CONTENT_RANGE_RE.match(resp.headers.get("Content-Range") or "")
+                        if match is None or int(match.group(1)) != 0:
+                            return None
+                        total = int(match.group(3)) or None
+                    elif resp.status == 200:  # the server ignored the range: take the start, drop the rest
+                        cl = resp.headers.get("Content-Length") or ""
+                        total = (int(cl) or None) if cl.isdigit() else None
+                    else:
+                        return None
+                    self._check_content_type(resp)
+                    data = bytearray()
+                    async for chunk in resp.content.iter_chunked(max_bytes):
+                        data.extend(chunk)
+                        if len(data) >= max_bytes:
+                            break
+                finally:
+                    resp.release()  # an unread remainder closes the connection instead of draining it
+        except (DirectDownloadUnavailable, TimeoutError, aiohttp.ClientError, OSError):
+            return None
+        return (bytes(data[:max_bytes]), total) if data else None
+
     @staticmethod
     def _cleanup(paths: Sequence[Path]) -> None:
         for p in paths:

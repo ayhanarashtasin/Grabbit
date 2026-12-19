@@ -20,6 +20,7 @@ import json
 import math
 import os
 import shutil
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -277,6 +278,82 @@ def photo_from_header(path: Path, size: int, *, compute_hash: bool = True) -> Pr
             has_audio=False,
             sha256=_sha256(path) if compute_hash else None,
         )
+    return None
+
+
+# ------------------------------------------------------------------ in-process MP4 track header
+def _mp4_boxes(data: bytes, start: int, end: int) -> Iterator[tuple[bytes, int, int]]:
+    """(type, body start, body end) of each box in `data[start:end]`. A box cut short by the end of a
+    prefix is still yielded (clamped), so the children at its start stay readable."""
+    pos = start
+    while pos + 8 <= end:
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        kind = data[pos + 4 : pos + 8]
+        header = 8
+        if size == 1:  # a 64-bit size follows the type
+            if pos + 16 > end:
+                return
+            size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+            header = 16
+        elif size == 0:  # the box runs to the end of the file
+            size = end - pos
+        if size < header:
+            return
+        yield kind, pos + header, min(end, pos + size)
+        pos += size
+
+
+def _mp4_child(data: bytes, parent: tuple[int, int] | None, kind: bytes) -> tuple[int, int] | None:
+    if parent is None:
+        return None
+    for found, start, end in _mp4_boxes(data, *parent):
+        if found == kind:
+            return start, end
+    return None
+
+
+def mp4_video_track(data: bytes) -> tuple[int, int, str] | None:
+    """(display width, display height, sample-entry fourcc) of the first video track of an MP4, read
+    from the START of the file.
+
+    A "fast start" file keeps `moov` in front of the media data and the track's sample description
+    in front of its sample tables, so a prefix of a few kilobytes is enough when the video track
+    comes first. None means not found or unusual: the caller then knows nothing more than before.
+    """
+    try:
+        moov = _mp4_child(data, (0, len(data)), b"moov")
+        if moov is None:
+            return None
+        for kind, start, end in _mp4_boxes(data, *moov):
+            if kind != b"trak":
+                continue
+            mdia = _mp4_child(data, (start, end), b"mdia")
+            hdlr = _mp4_child(data, mdia, b"hdlr")
+            if hdlr is None or data[hdlr[0] + 8 : hdlr[0] + 12] != b"vide":
+                continue
+            stbl = _mp4_child(data, _mp4_child(data, mdia, b"minf"), b"stbl")
+            stsd = _mp4_child(data, stbl, b"stsd")
+            if stsd is None or stsd[1] - stsd[0] < 8 + 36:
+                return None
+            entry = stsd[0] + 8  # version/flags and entry count, then the first sample entry
+            fourcc = data[entry + 4 : entry + 8]
+            width = int.from_bytes(data[entry + 32 : entry + 34], "big")
+            height = int.from_bytes(data[entry + 34 : entry + 36], "big")
+            if not width or not height or not (fourcc.isascii() and fourcc.isalnum()):
+                return None
+            tkhd = _mp4_child(data, (start, end), b"tkhd")
+            if tkhd is not None and tkhd[1] > tkhd[0]:
+                matrix = tkhd[0] + (52 if data[tkhd[0]] == 1 else 40)
+                if matrix + 20 <= tkhd[1]:
+                    a, b, c, d = (
+                        int.from_bytes(data[matrix + off : matrix + off + 4], "big", signed=True)
+                        for off in (0, 4, 12, 16)
+                    )
+                    if a == 0 and d == 0 and abs(b) == 0x10000 and abs(c) == 0x10000:
+                        width, height = height, width  # stored sideways: report the display orientation
+            return width, height, fourcc.decode("ascii")
+    except (IndexError, ValueError):
+        return None  # defensive: a malformed header is simply not understood
     return None
 
 
