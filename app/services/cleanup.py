@@ -63,6 +63,38 @@ def relaxed_mode(mode: int) -> int:
     return stat.S_IMODE(mode) | stat.S_IRWXU
 
 
+def _open_beneath(root: Path, rel: Path) -> int:
+    """Open `rel` beneath `root` without following symlinks at `root` or any path component.
+
+    On POSIX, walks every directory component with `dir_fd` + `O_DIRECTORY | O_NOFOLLOW` so a
+    concurrently swapped intermediate directory symlink cannot redirect the final `open()`.
+    `O_NONBLOCK` prevents blocking forever if a component is swapped for a FIFO.
+    """
+    parts = rel.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise OSError("invalid relative path")
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
+        return os.open(root / rel, file_flags)
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_fd = os.open(root, dir_flags)
+    try:
+        for component in parts[:-1]:
+            next_fd = os.open(component, dir_flags, dir_fd=dir_fd)
+            prev_fd, dir_fd = dir_fd, next_fd
+            os.close(prev_fd)
+        return os.open(parts[-1], file_flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 class WorkspaceManager:
     def __init__(
         self,
@@ -116,21 +148,24 @@ class WorkspaceManager:
     def resolve_inside(self, workspace: Path, candidate: Path | str) -> Path:
         """Return the real path of `candidate` if (and only if) it is a regular file inside
         `workspace`, reached without traversing a symlink. Raises MEDIA_INVALID otherwise."""
-        workspace = Path(workspace)
+        ws_abs = Path(os.path.abspath(workspace))
+        if ws_abs.is_symlink():
+            raise BotError(ErrorCode.MEDIA_INVALID, "symlink in path")
         p = Path(candidate)
         if not p.is_absolute():
-            p = workspace / p
+            p = ws_abs / p
         try:
-            lexical_rel = Path(os.path.abspath(p)).relative_to(os.path.abspath(workspace))
+            lexical_rel = Path(os.path.abspath(p)).relative_to(ws_abs)
         except ValueError:
             raise BotError(ErrorCode.MEDIA_INVALID, "path is outside the job workspace") from None
         if ".." in lexical_rel.parts:
             raise BotError(ErrorCode.MEDIA_INVALID, "path traversal")
         try:
+            ws_real = ws_abs.resolve(strict=True)
             real = p.resolve(strict=True)
         except (OSError, RuntimeError):
             raise BotError(ErrorCode.MEDIA_INVALID, "file missing or unresolvable") from None
-        if p.is_symlink() or real != workspace.resolve() / lexical_rel:
+        if p.is_symlink() or real != ws_real / lexical_rel:
             raise BotError(ErrorCode.MEDIA_INVALID, "symlink in path")
         try:
             mode = real.lstat().st_mode
@@ -143,17 +178,23 @@ class WorkspaceManager:
     def open_validated(self, workspace: Path, candidate: Path | str, *, expected_size: int) -> int:
         """Open a worker-produced file and return a read-only fd that is safe to upload from.
 
-        The extractor shares the work directory with the bot, so a path that was
-        valid a moment ago could be swapped for a symlink to one of the BOT's secrets before the
-        upload starts. Opening with O_NOFOLLOW and then verifying the *descriptor* (regular file,
-        expected size) closes that window: later changes to the path cannot affect the bytes we
+        The extractor shares the work directory with the bot, so either the file OR any
+        intermediate directory (including the job directory itself) could be swapped for a symlink
+        to one of the BOT's secrets before the upload starts. Traversing component-by-component
+        with `dir_fd` + `O_NOFOLLOW` and then verifying the *descriptor* (regular file, expected
+        size) closes that entire TOCTOU window: later path mutations cannot affect the bytes we
         read. The caller owns the fd and must `os.close` it.
         """
         real = self.resolve_inside(workspace, candidate)
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        ws_abs = Path(os.path.abspath(workspace))
         try:
-            fd = os.open(real, flags)
-        except OSError:
+            ws_real = ws_abs.resolve(strict=True)
+            rel = real.relative_to(ws_real)
+            if ws_abs.name:
+                fd = _open_beneath(ws_abs.parent.resolve(strict=True), Path(ws_abs.name) / rel)
+            else:
+                fd = _open_beneath(ws_real, rel)
+        except (OSError, ValueError):
             raise BotError(ErrorCode.MEDIA_INVALID, "cannot open file safely") from None
         try:
             st = os.fstat(fd)

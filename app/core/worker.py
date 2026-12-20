@@ -21,6 +21,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 from app.bot import messages
 from app.bot.messages import FinalReport
@@ -337,12 +338,7 @@ class JobRunner:
             self._inflight[flight_key] = flight_event
 
         try:
-            start = time.monotonic()
-            try:
-                direct_outcome = await self._extract(handle, validated, workspace, ctx)
-            finally:
-                ctx.extraction_s = round(time.monotonic() - start, 1)
-            self._raise_if_cancelled(handle)
+            direct_outcome = await self._extract(handle, validated, workspace, ctx)
 
             if direct_outcome is not None:
                 ctx.outcome = direct_outcome
@@ -356,6 +352,7 @@ class JobRunner:
                     await self._store_media_cache(job, ctx, expected=ctx.expected_count)
                 return
 
+            self._raise_if_cancelled(handle)
             assert ctx.result is not None
             ctx.expected_count = ctx.result.expected_count
             cur = await self.db.get_job(job_id)
@@ -592,61 +589,9 @@ class JobRunner:
     ) -> DeliveryOutcome | None:
         s = self.settings
         job_id = handle.job.id
-        direct_rejected = False
         direct_candidates_fn = getattr(self.extractor, "direct_url_candidates", None)
         deliver_direct_fn = getattr(self.deliverer, "deliver_direct_urls", None)
-
-        async def attempt() -> tuple[ExtractionResult | None, DeliveryOutcome | None]:
-            nonlocal direct_rejected
-            self.workspaces.clear(workspace)  # a retry must not see the previous attempt's partials
-            deadline = Deadline(s.extraction_timeout_seconds)
-            try:
-                async with asyncio.timeout(s.extraction_timeout_seconds + 5):
-                    request = self._resolved_request(handle, validated)
-                    t0 = time.monotonic()
-                    try:
-                        manifest = await self.extractor.discover(request, workspace, deadline)
-                    finally:
-                        ctx.discover_s = round(time.monotonic() - t0, 1)
-                    self._check_manifest(manifest, request)
-                    ctx.owner_only = manifest.access is Access.PERMITTED_OWNER
-                    ctx.resolved_post_id = ctx.resolved_post_id or manifest.post_id
-                    if manifest.post_type is PostType.STORY:
-                        ctx.resolved_post_hint = "story"
-
-                    # Optional fast path: let Telegram fetch eligible videos directly in Media mode.
-                    if (
-                        not direct_rejected
-                        and not ctx.owner_only
-                        and s.direct_telegram_url
-                        and request.delivery_mode is DeliveryMode.MEDIA
-                        and request.video_cap_bytes is None
-                        and direct_candidates_fn is not None
-                        and deliver_direct_fn is not None
-                    ):
-                        candidates = await direct_candidates_fn(request.job_id, manifest, deadline)
-                        if candidates:
-                            self._raise_if_cancelled(handle)
-                            await self._advance_to_uploading(job_id, manifest.expected_count)
-                            cur_job = await self.db.get_job(job_id) or handle.job
-                            self._fire_status(ctx, cur_job, messages.SENDING)
-                            tg0 = time.monotonic()
-                            outcome = await deliver_direct_fn(cur_job, candidates, post_details=manifest.post_details)
-                            if outcome is not None:
-                                ctx.telegram_s = round(time.monotonic() - tg0, 1)
-                                ctx.expected_count = manifest.expected_count
-                                ctx.direct_post_details = manifest.post_details
-                                return None, outcome
-                            direct_rejected = True
-
-                    t0 = time.monotonic()
-                    try:
-                        res = await self.extractor.fetch(request, manifest, workspace, deadline)
-                        return res, None
-                    finally:
-                        ctx.fetch_s = round(time.monotonic() - t0, 1)
-            except TimeoutError:
-                raise BotError(ErrorCode.DOWNLOAD_TIMEOUT, "hard extraction timeout") from None
+        extract_elapsed = 0.0
 
         def on_retry(n: int, delay: float, exc: BaseException) -> None:
             log_event(
@@ -659,15 +604,117 @@ class JobRunner:
                 error=getattr(getattr(exc, "code", None), "value", type(exc).__name__),
             )
 
-        try:
-            result, direct_outcome = await self._retry_extraction(validated.platform, attempt, on_retry=on_retry)
-        except BotError as err:
-            if err.code in {ErrorCode.EXTRACTOR_CHANGED, ErrorCode.DOWNLOAD_TIMEOUT}:
-                self.consecutive_extraction_failures += 1
-            raise
-        self.consecutive_extraction_failures = 0
+        async def discover_step(request: ExtractionRequest, deadline: Deadline) -> PostManifest:
+            t0 = time.monotonic()
+            try:
+                manifest = await self.extractor.discover(request, workspace, deadline)
+            finally:
+                ctx.discover_s = round(time.monotonic() - t0, 1)
+            self._check_manifest(manifest, request)
+            ctx.owner_only = manifest.access is Access.PERMITTED_OWNER
+            ctx.resolved_post_id = ctx.resolved_post_id or manifest.post_id
+            if manifest.post_type is PostType.STORY:
+                ctx.resolved_post_hint = "story"
+            return manifest
+
+        async def fetch_step(
+            request: ExtractionRequest, manifest: PostManifest, deadline: Deadline
+        ) -> ExtractionResult:
+            t0 = time.monotonic()
+            try:
+                return await self.extractor.fetch(request, manifest, workspace, deadline)
+            finally:
+                ctx.fetch_s = round(time.monotonic() - t0, 1)
+
+        async def initial_attempt() -> tuple[
+            ExtractionRequest, PostManifest, list[Any] | None, ExtractionResult | None
+        ]:
+            self.workspaces.clear(workspace)  # a retry must not see the previous attempt's partials
+            deadline = Deadline(s.extraction_timeout_seconds)
+            try:
+                async with asyncio.timeout(s.extraction_timeout_seconds + 5):
+                    request = self._resolved_request(handle, validated)
+                    manifest = await discover_step(request, deadline)
+
+                    # Optional fast path: probe CDN URLs inside the extraction timeout, then
+                    # return before calling Telegram so direct-URL sends are never wrapped in the
+                    # extraction timeout or replayed by `_retry_extraction`.
+                    if (
+                        not ctx.owner_only
+                        and s.direct_telegram_url
+                        and request.delivery_mode is DeliveryMode.MEDIA
+                        and request.video_cap_bytes is None
+                        and direct_candidates_fn is not None
+                        and deliver_direct_fn is not None
+                    ):
+                        candidates = await direct_candidates_fn(request.job_id, manifest, deadline)
+                        if candidates:
+                            return request, manifest, candidates, None
+
+                    return request, manifest, None, await fetch_step(request, manifest, deadline)
+            except TimeoutError:
+                raise BotError(ErrorCode.DOWNLOAD_TIMEOUT, "hard extraction timeout") from None
+
+        async def run_extraction[T](attempt_fn: Callable[[], Awaitable[T]]) -> T:
+            nonlocal extract_elapsed
+            t0 = time.monotonic()
+            try:
+                out = await self._retry_extraction(validated.platform, attempt_fn, on_retry=on_retry)
+            except BotError as err:
+                if err.code in {ErrorCode.EXTRACTOR_CHANGED, ErrorCode.DOWNLOAD_TIMEOUT}:
+                    self.consecutive_extraction_failures += 1
+                raise
+            finally:
+                extract_elapsed += time.monotonic() - t0
+                ctx.extraction_s = round(extract_elapsed, 1)
+            self.consecutive_extraction_failures = 0
+            return out
+
+        request, manifest, candidates, result = await run_extraction(initial_attempt)
+
+        if candidates is not None and deliver_direct_fn is not None:
+            self._raise_if_cancelled(handle)
+            await self._advance_to_uploading(job_id, manifest.expected_count)
+            cur_job = await self.db.get_job(job_id) or handle.job
+            self._fire_status(ctx, cur_job, messages.SENDING)
+            tg0 = time.monotonic()
+            try:
+                outcome = await deliver_direct_fn(cur_job, candidates, post_details=manifest.post_details)
+            except TimeoutError:
+                positions = [c.position for c in candidates]
+                await self.db.record_delivery(job_id, 0, positions, "unknown", [], ErrorCode.DELIVERY_UNKNOWN)
+                outcome = DeliveryOutcome(unknown_positions=positions)
+            finally:
+                ctx.telegram_s = round(time.monotonic() - tg0, 1)
+            if outcome is not None:
+                ctx.expected_count = manifest.expected_count
+                ctx.direct_post_details = manifest.post_details
+                return outcome
+
+            # Telegram definitely rejected the direct URL (TelegramBadRequest -> None): fall back
+            # to local download + upload. Reuse the already-discovered manifest on the first try;
+            # any retry re-discovers so expired CDN URLs / popped discovery caches refresh.
+            self._raise_if_cancelled(handle)
+            cached_manifest: PostManifest | None = manifest
+
+            async def fallback_attempt() -> ExtractionResult:
+                nonlocal cached_manifest
+                self.workspaces.clear(workspace)
+                deadline = Deadline(s.extraction_timeout_seconds)
+                try:
+                    async with asyncio.timeout(s.extraction_timeout_seconds + 5):
+                        cur_manifest = cached_manifest
+                        cached_manifest = None
+                        if cur_manifest is None:
+                            cur_manifest = await discover_step(request, deadline)
+                        return await fetch_step(request, cur_manifest, deadline)
+                except TimeoutError:
+                    raise BotError(ErrorCode.DOWNLOAD_TIMEOUT, "hard extraction timeout") from None
+
+            result = await run_extraction(fallback_attempt)
+
         ctx.result = result
-        return direct_outcome
+        return None
 
     def _check_manifest(self, manifest: PostManifest, request: ExtractionRequest) -> None:
         owner_reel = (

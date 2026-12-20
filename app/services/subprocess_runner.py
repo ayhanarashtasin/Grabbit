@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import time
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -181,12 +182,43 @@ def _dir_size(path: Path) -> int:
     return total
 
 
+_CLEANED_PROCS: weakref.WeakSet[asyncio.subprocess.Process] = weakref.WeakSet()
+
+
+def _pgrp_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+async def _wait_pgrp_exit(pgid: int, timeout: float) -> None:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while _pgrp_alive(pgid):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(0.05, remaining))
+
+
 async def kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-    """Terminate the process and everything it spawned. Safe to call repeatedly."""
-    if proc.returncode is not None:
+    """Terminate the process and everything it spawned. Safe to call repeatedly.
+
+    On POSIX, callers spawn with `start_new_session=True`, so `proc.pid` is also the process
+    group id. Even when `proc` itself has already exited (e.g. `os._exit` or a parent exiting
+    while grandchildren still run), we still signal the process group if descendants remain,
+    and let the group drain during the SIGTERM grace window before escalating to SIGKILL.
+    """
+    if proc in _CLEANED_PROCS:
         return
     pid = proc.pid
     if IS_WINDOWS:
+        if proc.returncode is not None:
+            _CLEANED_PROCS.add(proc)
+            return
         with contextlib.suppress(Exception):
             killer = await asyncio.create_subprocess_exec(
                 "taskkill",
@@ -199,19 +231,58 @@ async def kill_process_tree(proc: asyncio.subprocess.Process) -> None:
                 stderr=subprocess.DEVNULL,
             )
             await asyncio.wait_for(killer.wait(), 10)
-    else:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), 5)
+        _CLEANED_PROCS.add(proc)
+        return
+
+    own_pgrp = os.getpgrp()
+    can_killpg = pid > 0 and pid != own_pgrp
+    if proc.returncode is not None:
+        # Parent is already reaped: only signal the process group if descendants are still alive.
+        if not can_killpg or not _pgrp_alive(pid):
+            _CLEANED_PROCS.add(proc)
+            return
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(pid, signal.SIGTERM)
+        await _wait_pgrp_exit(pid, KILL_GRACE_SECONDS)
+        if _pgrp_alive(pid):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+        _CLEANED_PROCS.add(proc)
+        return
+
+    deadline = time.monotonic() + KILL_GRACE_SECONDS
+    if can_killpg:
         try:
-            await asyncio.wait_for(proc.wait(), KILL_GRACE_SECONDS)
-        except TimeoutError:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                proc.terminate()
+        except PermissionError:
             pass
+    else:
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(pid, signal.SIGKILL)
-    with contextlib.suppress(Exception):
-        proc.kill()
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(proc.wait(), 5)
+            proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), KILL_GRACE_SECONDS)
+    except TimeoutError:
+        pass
+    if can_killpg and _pgrp_alive(pid):
+        # Give surviving children (e.g. Playwright's node driver tearing down Chromium) the rest
+        # of the SIGTERM grace window before SIGKILLing the process group.
+        await _wait_pgrp_exit(pid, deadline - time.monotonic())
+        if _pgrp_alive(pid):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+    if proc.returncode is None:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), 5)
+    _CLEANED_PROCS.add(proc)
 
 
 class SubprocessRunner:
@@ -278,13 +349,27 @@ class SubprocessRunner:
             except TimeoutError:
                 timed_out = True
                 await kill_process_tree(proc)
-            stdout, out_trunc = await asyncio.wait_for(out_task, 10)
-            stderr, err_trunc = await asyncio.wait_for(err_task, 10)
+            drain_timeout = min(10.0, max(1.0, float(timeout)))
+            _done, pending = await asyncio.wait({out_task, err_task}, timeout=drain_timeout)
+            if pending:
+                # A grandchild is still holding stdout or stderr open after the direct child exited.
+                timed_out = True
+                if proc not in _CLEANED_PROCS:
+                    await kill_process_tree(proc)
+                    _done2, pending = await asyncio.wait(pending, timeout=2.0)
+                for t in pending:
+                    t.cancel()
+            drain_results = await asyncio.gather(out_task, err_task, return_exceptions=True)
+            stdout, out_trunc = drain_results[0] if isinstance(drain_results[0], tuple) else (b"", False)
+            stderr, err_trunc = drain_results[1] if isinstance(drain_results[1], tuple) else (b"", False)
+            # Reap any lingering descendants in the process group that closed stdio and kept running.
+            await kill_process_tree(proc)
         except BaseException:
             # Cancellation (user /cancel, shutdown) or any failure: never leave the tree running.
             await asyncio.shield(kill_process_tree(proc))
             for t in (out_task, err_task):
                 t.cancel()
+            await asyncio.gather(out_task, err_task, return_exceptions=True)
             raise
         finally:
             if watch_task is not None:

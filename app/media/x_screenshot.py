@@ -174,13 +174,14 @@ async def capture_x_post(
             max_stdout=4096,
             max_stderr=4096,
         )
-        output = home / _FILE_NAME
-        if result.returncode != 0 or result.timed_out or result.killed_for_budget or not output.is_file():
+        if result.returncode != 0 or result.timed_out or result.killed_for_budget:
             log_event(log, logging.INFO, "X screenshot unavailable", timed_out=result.timed_out)
             return None
-        if not 0 < output.stat().st_size <= min(max_bytes, _MAX_SCREENSHOT_BYTES):
+        data = _read_capture(home / _FILE_NAME, min(max_bytes, _MAX_SCREENSHOT_BYTES))
+        if data is None:
+            log_event(log, logging.INFO, "X screenshot unavailable", timed_out=False)
             return None
-        return output.read_bytes()
+        return data
 
 
 def _allowed_request(url: str, method: str, resource: str, post_id: str) -> bool:
@@ -613,11 +614,32 @@ class _WorkerProcess:
         return Path(self.home.name)
 
 
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
 def _read_capture(path: Path, limit: int) -> bytes | None:
-    """Read the worker's PNG without following a planted link, within the size limit."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    """Read the worker's PNG without following a planted link (file or parent dir), within the size limit."""
+    if limit <= 0:
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        fd = os.open(path, flags)
+        if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY"):
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            dir_fd = os.open(path.parent, dir_flags)
+            try:
+                fd = os.open(path.name, flags, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+        else:
+            if path.is_symlink():
+                return None
+            fd = os.open(path, flags)
     except OSError:
         return None
     with os.fdopen(fd, "rb") as handle:
@@ -625,7 +647,9 @@ def _read_capture(path: Path, limit: int) -> bytes | None:
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
             return None
         data = handle.read(limit + 1)
-    return data if 0 < len(data) <= limit else None
+    if not (0 < len(data) <= limit and data.startswith(_PNG_MAGIC)):
+        return None
+    return data
 
 
 class XScreenshotWorker:

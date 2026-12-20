@@ -2011,3 +2011,443 @@ async def test_tiktok_single_photo_soundtrack_button_on_demand(tmp_path: Path) -
         "No soundtrack is available for this post."
     )
     assert i18n.t("es", "soundtrack_button") == "Descargar sonido"
+
+
+# ------------------------------------------------------------------ 10. Critical Audit Hardening (C1, C2, C3)
+async def test_direct_url_delivery_isolated_from_extraction_timeout_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import hashlib
+    import uuid
+
+    from app.core import worker as worker_mod
+    from app.core.contracts import ExtractionResult
+    from app.extractors.base import DirectUrlItem
+
+    # Track whether asyncio.timeout(extraction_timeout_seconds + 5) is active during Telegram direct send.
+    real_timeout = asyncio.timeout
+    active_timeouts = 0
+
+    @contextlib.asynccontextmanager
+    async def tracked_timeout(delay: float | None):
+        nonlocal active_timeouts
+        active_timeouts += 1
+        try:
+            async with real_timeout(0.05 if delay and delay >= 5 else delay):
+                yield
+        finally:
+            active_timeouts -= 1
+
+    monkeypatch.setattr(worker_mod.asyncio, "timeout", tracked_timeout)
+
+    class _DirectExtractor:
+        def __init__(self, *, fail_first_fetch: bool = False) -> None:
+            self.discover_calls = 0
+            self.fetch_calls = 0
+            self.fail_first_fetch = fail_first_fetch
+
+        async def resolve(self, validated: Any, deadline: Any) -> Any:
+            return validated
+
+        async def discover(self, request: ExtractionRequest, workspace: Path, deadline: Any) -> PostManifest:
+            self.discover_calls += 1
+            return PostManifest(
+                platform=Platform.X,
+                post_id="999111222",
+                post_type=PostType.VIDEO,
+                access=Access.PERMITTED_PUBLIC,
+                expected_count=1,
+                count_verified=True,
+                items=[ItemDescriptor(source_item_id="v1", position=0, kind=ItemKind.VIDEO)],
+            )
+
+        async def direct_url_candidates(self, job_id: object, manifest: PostManifest, deadline: Any):
+            return [
+                DirectUrlItem(
+                    position=0,
+                    kind=ItemKind.VIDEO,
+                    url="https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/demo.mp4",
+                    width=720,
+                    height=1280,
+                    duration=5.0,
+                    size_bytes=1_000_000,
+                )
+            ]
+
+        async def fetch(
+            self, request: ExtractionRequest, manifest: PostManifest, workspace: Path, deadline: Any
+        ) -> ExtractionResult:
+            self.fetch_calls += 1
+            if self.fail_first_fetch and self.fetch_calls == 1:
+                raise BotError(ErrorCode.DOWNLOAD_TIMEOUT, "transient fetch failure")
+            payload = b"\x00\x00\x00\x18ftypmp42" + b"0" * 256
+            out = (workspace / "clip.mp4").resolve()
+            out.write_bytes(payload)
+            return ExtractionResult(
+                expected_count=1,
+                completeness="complete",
+                assets=[
+                    MediaAsset(
+                        position=0,
+                        source_item_id="v1",
+                        kind=ItemKind.VIDEO,
+                        mime_type="video/mp4",
+                        local_path=out,
+                        size_bytes=len(payload),
+                        sha256=hashlib.sha256(payload).hexdigest(),
+                        container="mp4",
+                        video_codec="h264",
+                        audio_codec="aac",
+                        pix_fmt="yuv420p",
+                        width=720,
+                        height=1280,
+                        duration_seconds=5.0,
+                    )
+                ],
+            )
+
+        async def health(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            return None
+
+    v = validate_url("https://x.com/user/status/999111222")
+
+    async def _run_case(
+        job_hex: str,
+        *,
+        bot_send_behavior: str,
+        fail_first_fetch: bool = False,
+        raise_raw_timeout: bool = False,
+    ) -> tuple[JobState, int, int, int, list[int]]:
+        db = MemoryDatabase()
+        settings = Settings(
+            _env_file=None,
+            work_dir=tmp_path / f"w_{job_hex[:6]}",
+            data_dir=tmp_path / f"d_{job_hex[:6]}",
+            extraction_timeout_seconds=5,
+            retry_max_attempts=2,
+            direct_telegram_url=True,
+            media_cache_ttl_seconds=0,
+            x_screenshot_warm=False,
+        )
+        ws = WorkspaceManager(settings.work_dir)
+        bot = FakeBot()
+        notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+        deliverer = TelegramDeliverer(bot, db, settings, ws)  # type: ignore[arg-type]
+        direct_calls = 0
+        seen_active_timeouts: list[int] = []
+        orig_send_video = bot.send_video
+
+        async def fake_send_video(**kwargs: Any) -> Any:
+            if isinstance(kwargs.get("video"), str):
+                if bot_send_behavior == "slow_ok":
+                    await asyncio.sleep(0.15)  # Longer than the 0.05s extraction timeout!
+                elif bot_send_behavior == "timeout":
+                    raise TimeoutError("telegram api timed out mid-send")
+                elif bot_send_behavior == "bad_request":
+                    from aiogram.exceptions import TelegramBadRequest
+                    from aiogram.methods import SendVideo
+
+                    raise TelegramBadRequest(
+                        method=SendVideo(chat_id=1, video="x"), message="Bad Request: failed to get HTTP URL content"
+                    )
+            return await orig_send_video(**kwargs)
+
+        bot.send_video = fake_send_video  # type: ignore[method-assign]
+        orig_deliver_direct = deliverer.deliver_direct_urls
+
+        async def spy_deliver_direct(*args: Any, **kwargs: Any):
+            nonlocal direct_calls
+            direct_calls += 1
+            seen_active_timeouts.append(active_timeouts)
+            if raise_raw_timeout:
+                raise TimeoutError("direct deliverer raw timeout")
+            return await orig_deliver_direct(*args, **kwargs)
+
+        deliverer.deliver_direct_urls = spy_deliver_direct  # type: ignore[method-assign]
+        ext = _DirectExtractor(fail_first_fetch=fail_first_fetch)
+
+        async def _no_sleep(_d: float) -> None:
+            return None
+
+        runner = JobRunner(
+            settings=settings,
+            db=db,  # type: ignore[arg-type]
+            extractor=ext,
+            deliverer=deliverer,
+            notifier=notifier,
+            workspaces=ws,
+            sleep=_no_sleep,
+        )
+        job = db.new_job_record(
+            job_id=job_hex,
+            owner_id=42,
+            chat_id=42,
+            origin_message_id=1,
+            original_url=v.original_url,
+            platform=v.platform,
+            delivery_mode=DeliveryMode.MEDIA,
+            ttl_hours=24,
+        )
+        assert await db.reserve_job(job, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+        req = ExtractionRequest(
+            job_id=uuid.UUID(job_hex),
+            owner_id=42,
+            chat_id=42,
+            origin_message_id=1,
+            original_url=v.original_url,
+            extraction_url=v.extraction_url,
+            platform=v.platform,
+            delivery_mode=DeliveryMode.MEDIA,
+            post_hint=v.post_hint,
+        )
+        await runner.run(JobHandle(job=job, request=req, validated=v))
+        final = await db.get_job(job.id)
+        assert final is not None
+        return final.state, direct_calls, ext.discover_calls, ext.fetch_calls, seen_active_timeouts
+
+    # 1. Slow direct Telegram send (> extraction timeout) succeeds cleanly outside extraction timeout, never retried.
+    st, direct_calls, discovers, fetches, timeouts = await _run_case("1" * 32, bot_send_behavior="slow_ok")
+    assert st is JobState.COMPLETED
+    assert (direct_calls, discovers, fetches, timeouts) == (1, 1, 0, [0])
+
+    # 2. Ambiguous Telegram timeout during direct send ends in DELIVERY_UNKNOWN: NEVER retried, NEVER falls back!
+    st, direct_calls, discovers, fetches, timeouts = await _run_case("2" * 32, bot_send_behavior="timeout")
+    assert st is JobState.DELIVERY_UNKNOWN
+    assert (direct_calls, discovers, fetches, timeouts) == (1, 1, 0, [0])
+
+    # 3. Even a raw TimeoutError from a deliverer ends in DELIVERY_UNKNOWN without retrying.
+    st, direct_calls, discovers, fetches, timeouts = await _run_case(
+        "3" * 32, bot_send_behavior="slow_ok", raise_raw_timeout=True
+    )
+    assert st is JobState.DELIVERY_UNKNOWN
+    assert (direct_calls, discovers, fetches, timeouts) == (1, 1, 0, [0])
+
+    # 4. TelegramBadRequest (None) falls back to local fetch reusing the manifest (no extra discover).
+    st, direct_calls, discovers, fetches, _ = await _run_case("4" * 32, bot_send_behavior="bad_request")
+    assert st is JobState.COMPLETED
+    assert (direct_calls, discovers, fetches) == (1, 1, 1)
+
+    # 5. If fallback fetch fails with a retryable error, retry re-discovers & fetches without re-calling direct_url.
+    st, direct_calls, discovers, fetches, _ = await _run_case(
+        "5" * 32, bot_send_behavior="bad_request", fail_first_fetch=True
+    )
+    assert st is JobState.COMPLETED
+    assert (direct_calls, discovers, fetches) == (1, 2, 2)
+
+
+async def test_kill_process_tree_and_subprocess_runner_orphan_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX process-group test")
+
+    from app.services import subprocess_runner
+    from app.services.subprocess_runner import SubprocessRunner, kill_process_tree, sanitized_env
+
+    monkeypatch.setattr(subprocess_runner, "KILL_GRACE_SECONDS", 0.3)
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    # 1. Parent spawns a long-lived grandchild and calls os._exit(3) (mimicking XScreenshotWorker chrome crash).
+    pid_file = tmp_path / "gc1.pid"
+    child_code = (
+        "import os, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"f = open({str(pid_file)!r}, 'w'); f.write(str(p.pid)); f.close(); "
+        "os._exit(3)"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        child_code,
+        start_new_session=True,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    rc = await proc.wait()
+    assert rc == 3 and proc.returncode == 3
+    gc_pid = int(pid_file.read_text().strip())
+    assert _pid_alive(gc_pid)  # Still alive right after parent exited!
+
+    await kill_process_tree(proc)
+    assert not _pid_alive(gc_pid)
+    # Repeated call is a safe idempotent no-op.
+    await kill_process_tree(proc)
+
+    # 2. SubprocessRunner.run(): parent exits 0 while a grandchild holds stdout open -> timed_out=True, grandchild dead.
+    pid_file2 = tmp_path / "gc2.pid"
+    hold_pipe_code = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"f = open({str(pid_file2)!r}, 'w'); f.write(str(p.pid)); f.close(); "
+        "print('hello', flush=True)"
+    )
+    res = await SubprocessRunner().run(
+        [sys.executable, "-c", hold_pipe_code],
+        cwd=tmp_path,
+        env=sanitized_env(tmp_path),
+        timeout=1.5,
+    )
+    gc_pid2 = int(pid_file2.read_text().strip())
+    assert res.returncode == 0
+    assert res.timed_out is True
+    assert b"hello" in res.stdout
+    assert not _pid_alive(gc_pid2)
+
+    # 3. SubprocessRunner.run(): parent exits 0 while a grandchild with closed stdio stays alive -> grandchild reaped.
+    pid_file3 = tmp_path / "gc3.pid"
+    detached_io_code = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"f = open({str(pid_file3)!r}, 'w'); f.write(str(p.pid)); f.close(); "
+        "print('done', flush=True)"
+    )
+    res3 = await SubprocessRunner().run(
+        [sys.executable, "-c", detached_io_code],
+        cwd=tmp_path,
+        env=sanitized_env(tmp_path),
+        timeout=3.0,
+    )
+    gc_pid3 = int(pid_file3.read_text().strip())
+    assert res3.returncode == 0 and res3.timed_out is False
+    assert not _pid_alive(gc_pid3)
+
+
+async def test_open_validated_and_capture_x_post_block_symlinks_and_fifos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import sys
+
+    from app.media import x_screenshot
+    from app.media.x_screenshot import _PNG_MAGIC, _read_capture, capture_x_post
+    from app.services.cleanup import _open_beneath
+    from app.services.subprocess_runner import ProcessResult, SubprocessRunner
+
+    # --- A. WorkspaceManager.open_validated & _open_beneath ---
+    ws_mgr = WorkspaceManager(tmp_path / "jobs")
+    job_id = "a" * 32
+    ws = ws_mgr.create(job_id)
+    sub = ws / "nested"
+    sub.mkdir()
+    media = sub / "clip.mp4"
+    media.write_bytes(b"0123456789")
+
+    # Happy path: nested regular file opens cleanly and reads exact bytes.
+    fd = ws_mgr.open_validated(ws, media, expected_size=10)
+    try:
+        assert os.pread(fd, 10, 0) == b"0123456789"
+    finally:
+        os.close(fd)
+
+    # Size mismatch rejected cleanly.
+    with pytest.raises(BotError) as size_err:
+        ws_mgr.open_validated(ws, media, expected_size=99)
+    assert size_err.value.code is ErrorCode.MEDIA_INVALID
+
+    if sys.platform != "win32":
+        outside = tmp_path / "secrets"
+        outside.mkdir()
+        secret = outside / "bot_token"
+        secret.write_bytes(b"SECRET1234")
+
+        # 1. Final-component symlink rejected.
+        file_link = ws / "tok.mp4"
+        file_link.symlink_to(secret)
+        with pytest.raises(BotError) as err1:
+            ws_mgr.open_validated(ws, file_link, expected_size=10)
+        assert err1.value.code is ErrorCode.MEDIA_INVALID
+
+        # 2. Intermediate-directory symlink rejected by BOTH resolve_inside and atomic _open_beneath (TOCTOU safe).
+        dir_link = ws / "swap"
+        dir_link.symlink_to(outside)
+        with pytest.raises(BotError) as err2:
+            ws_mgr.open_validated(ws, dir_link / "bot_token", expected_size=10)
+        assert err2.value.code is ErrorCode.MEDIA_INVALID
+        with pytest.raises(OSError):
+            _open_beneath(ws, Path("swap/bot_token"))
+
+        # 3. Workspace-root symlink itself rejected by BOTH resolve_inside and _open_beneath.
+        ws_link = tmp_path / "jobs" / ("b" * 32)
+        ws_link.symlink_to(outside)
+        with pytest.raises(BotError) as err3:
+            ws_mgr.open_validated(ws_link, ws_link / "bot_token", expected_size=10)
+        assert err3.value.code is ErrorCode.MEDIA_INVALID
+        with pytest.raises(OSError):
+            _open_beneath(tmp_path / "jobs", Path(("b" * 32) + "/bot_token"))
+
+        # 4. Planted FIFO is rejected immediately without hanging (O_NONBLOCK + S_ISREG).
+        fifo = ws / "pipe.mp4"
+        os.mkfifo(fifo)
+        with pytest.raises(BotError) as err4:
+            ws_mgr.open_validated(ws, fifo, expected_size=0)
+        assert err4.value.code is ErrorCode.MEDIA_INVALID
+        # Even direct _open_beneath on a FIFO does not block!
+        fifo_fd = _open_beneath(ws, Path("pipe.mp4"))
+        os.close(fifo_fd)
+
+        # --- B. _read_capture & one-shot capture_x_post ---
+        cap_dir = tmp_path / "cap"
+        cap_dir.mkdir()
+        real_png = cap_dir / "ok.png"
+        png_bytes = _PNG_MAGIC + b"\x00\x00\x00\rIHDRfake"
+        real_png.write_bytes(png_bytes)
+        assert _read_capture(real_png, 1024) == png_bytes
+
+        # Non-PNG regular file rejected (defense-in-depth).
+        not_png = cap_dir / "plain.png"
+        not_png.write_bytes(b"not a png file")
+        assert _read_capture(not_png, 1024) is None
+
+        # Symlink to a valid PNG rejected.
+        ext_png = outside / "real.png"
+        ext_png.write_bytes(png_bytes)
+        png_link = cap_dir / "link.png"
+        png_link.symlink_to(ext_png)
+        assert _read_capture(png_link, 1024) is None
+
+        # Symlinked parent directory rejected.
+        dir_sym = tmp_path / "cap_link"
+        dir_sym.symlink_to(outside)
+        assert _read_capture(dir_sym / "real.png", 1024) is None
+
+        # Planted FIFO rejected immediately without hanging.
+        cap_fifo = cap_dir / "fifo.png"
+        os.mkfifo(cap_fifo)
+        assert _read_capture(cap_fifo, 1024) is None
+
+        # One-shot capture_x_post() refuses a symlink x-post.png planted by the child process.
+        async def fake_run(self: SubprocessRunner, args: Any, *, cwd: Path, **kwargs: Any) -> ProcessResult:
+            (cwd / x_screenshot._FILE_NAME).symlink_to(ext_png)
+            return ProcessResult(returncode=0, stdout=b"", stderr=b"")
+
+        monkeypatch.setattr(SubprocessRunner, "run", fake_run)
+        assert (
+            await capture_x_post("1234567890", ws, max_bytes=1_000_000, min_free_bytes=0, proxy=None, worker=None)
+            is None
+        )
+
+        # One-shot capture_x_post() accepts a genuine regular PNG written by the child process.
+        async def fake_run_ok(self: SubprocessRunner, args: Any, *, cwd: Path, **kwargs: Any) -> ProcessResult:
+            (cwd / x_screenshot._FILE_NAME).write_bytes(png_bytes)
+            return ProcessResult(returncode=0, stdout=b"", stderr=b"")
+
+        monkeypatch.setattr(SubprocessRunner, "run", fake_run_ok)
+        assert (
+            await capture_x_post("1234567890", ws, max_bytes=1_000_000, min_free_bytes=0, proxy=None, worker=None)
+            == png_bytes
+        )
