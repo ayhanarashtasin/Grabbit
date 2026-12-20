@@ -76,6 +76,10 @@ _CAROUSEL_OMISSION_CODES = frozenset(
 # The progressive MP4's sample description sits in its first kilobyte; 32 KiB leaves room for odd layouts.
 _PROGRESSIVE_HEAD_BYTES = 32 << 10
 _PROGRESSIVE_CODECS = {"avc1": "avc1", "avc3": "avc1", "hvc1": "hvc1", "hev1": "hvc1", "vp09": "vp09", "av01": "av01"}
+# 720p-class floor for preferring Instagram's ready-made native MP4 over a higher-res VP9/AV1 DASH track:
+# 680 allows minor non-16:9 rounding (e.g. 1276x718); 1200 covers 720p-class ultrawide (e.g. 1280x534).
+_NATIVE_PROGRESSIVE_MIN_SHORT_EDGE = 680
+_NATIVE_PROGRESSIVE_MIN_LONG_EDGE = 1200
 
 
 class _FastInstagramVideoFallback(Exception):
@@ -193,17 +197,22 @@ class InstagramAdapter:
     async def _size_progressive(self, item: FastInstagramItem, deadline: Deadline) -> list[FormatDescriptor]:
         """Give Instagram's ready-made progressive MP4 its real resolution so that it can be ranked.
 
-        The page does not say how large that file is, so it ranked below every DASH track - including a VP9
-        track of the SAME resolution, which Media mode then has to re-encode to H.264: slow on a CPU, and a
-        second lossy generation. The file's first bytes state its size; with it, an equal-resolution H.264
-        file wins on compatibility, as the ranking intends (resolution, then compatibility, then bitrate).
+        The page does not say how large that file is, so it ranked below every DASH track - including VP9
+        tracks that Media mode then has to re-encode to H.264 on CPU (slow, and a second lossy generation).
+        The file's first bytes state its dimensions and codec.
 
-        Nothing changes unless the current pick needs re-encoding, and the file is only described when it
-        cannot cost quality: never when a DASH track it would outrank carries more bits than it does.
+        When `ctx.instagram_prefer_native_h264` is enabled (Media mode default), a ready-made native MP4
+        that matches the top resolution or meets the 720p-class floor is preferred over higher-resolution
+        VP9/AV1 DASH tracks, avoiding CPU transcoding and enabling direct Telegram URL delivery while
+        retaining same/lower-resolution fallbacks. When disabled, resolution stays strictly first and a
+        progressive file is only described when no outranked DASH track carries more bits.
         """
         formats = list(item.formats)
         downloader = self.ctx.downloader
-        blind = [f for f in formats if f.has_video and f.has_audio and not (f.width and f.height)]
+        has_dash_audio = any(f.has_audio and not f.has_video for f in formats)
+        blind = [
+            f for f in formats if f.has_video and (f.has_audio or not has_dash_audio) and not (f.width and f.height)
+        ]
         if downloader is None or len(blind) != 1:
             return formats
         progressive = blind[0]
@@ -211,11 +220,8 @@ class InstagramAdapter:
             top = select_format(formats).video
         except BotError:
             return formats
-        if (
-            top is None
-            or top is progressive
-            or _codec_family(top.vcodec) in native_video_codecs(native_hevc=self.ctx.native_hevc)
-        ):
+        native_codecs = native_video_codecs(native_hevc=self.ctx.native_hevc)
+        if top is None or top is progressive or _codec_family(top.vcodec) in native_codecs:
             return formats  # the pick already plays as it is: leave the ranking alone
         source = item.sources.get(progressive.format_id)
         if source is None or not source.url.startswith("https://"):
@@ -233,16 +239,43 @@ class InstagramAdapter:
         width, height, _fourcc = track
         size = head[1]
         tbr = round(size * 8 / 1000 / item.duration, 3) if (size and item.duration) else None
-        outranked = [
-            f.tbr or 0.0
-            for f in formats
-            if f.has_video and not f.has_audio and (f.width or 0) * (f.height or 0) <= width * height
-        ]
-        if outranked and max(outranked) > (tbr or 0.0):
-            return formats
+        prog_pixels = width * height
+        top_pixels = (top.width or 0) * (top.height or 0)
+        meets_native_floor = (
+            prog_pixels >= top_pixels > 0
+            or min(width, height) >= _NATIVE_PROGRESSIVE_MIN_SHORT_EDGE
+            or max(width, height) >= _NATIVE_PROGRESSIVE_MIN_LONG_EDGE
+        )
+        prefer_native = (
+            self.ctx.instagram_prefer_native_h264
+            and _codec_family(codec) in native_codecs
+            and size is not None
+            and size > 0
+            and meets_native_floor
+        )
         described = progressive.model_copy(
             update={"width": width, "height": height, "vcodec": codec, "filesize": size, "tbr": tbr}
         )
+        if prefer_native:
+            if self.ctx.file_cap_bytes is None or size <= self.ctx.file_cap_bytes:
+                return [
+                    described if f is progressive else f
+                    for f in formats
+                    if not (
+                        f.has_video
+                        and not f.has_audio
+                        and _codec_family(f.vcodec) not in native_codecs
+                        and (f.width or 0) * (f.height or 0) > prog_pixels
+                    )
+                ]
+            return [described if f is progressive else f for f in formats]
+        outranked = [
+            f.tbr or 0.0
+            for f in formats
+            if f.has_video and not f.has_audio and (f.width or 0) * (f.height or 0) <= prog_pixels
+        ]
+        if outranked and max(outranked) > (tbr or 0.0):
+            return formats
         return [described if f is progressive else f for f in formats]
 
     async def _discover_fast_instagram(

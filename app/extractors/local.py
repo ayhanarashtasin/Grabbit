@@ -112,6 +112,7 @@ class LocalExtractionBackend:
             file_cap_bytes=settings.file_cap_bytes,
             runner=self.runner,
             native_hevc=settings.native_hevc,
+            instagram_prefer_native_h264=settings.instagram_prefer_native_h264,
             min_free_bytes=settings.min_free_disk_bytes,
             max_temp_bytes=settings.max_temp_bytes_per_job,
         )

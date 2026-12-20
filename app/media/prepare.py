@@ -161,6 +161,7 @@ def _transcode_encode_args(
     audio_codec: str | None,
     duration_seconds: float | None,
     max_file_bytes: int | None,
+    source_video_bytes: int | None = None,
     hw_encoder: str | None = None,
     width: int | None = None,
     height: int | None = None,
@@ -169,14 +170,20 @@ def _transcode_encode_args(
     audio_fam = _audio_family(audio_codec) if audio_codec else None
     keep_audio = audio_fam in NATIVE_AUDIO_CODECS
     audio_args = ["-c:a", "copy"] if keep_audio else ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
-    rate_args: list[str] = []
+    video_max_kbps: int | None = None
     if max_file_bytes and duration_seconds and duration_seconds > 0:
         audio_kbps = 192 if keep_audio else (128 if audio_fam else 0)
         total_kbps = int((max_file_bytes * 0.88 * 8) / (duration_seconds * 1000))
         video_max_kbps = max(150, total_kbps - audio_kbps)
-        # Only cap VBV when needed (< 50 Mbps); huge caps (e.g. 1.9 GB on short clips) overflow x264's 32-bit VBV.
-        if video_max_kbps < 50_000:
-            rate_args = ["-maxrate", f"{video_max_kbps}k", "-bufsize", f"{video_max_kbps * 2}k"]
+    # Prevent CRF transcode of low-bitrate VP9/AV1 clips from ballooning 3-4x in size and slowing uploads.
+    if video_codec in {"vp9", "av1"} and source_video_bytes and duration_seconds and duration_seconds > 0:
+        source_kbps = (source_video_bytes * 8) / (duration_seconds * 1000)
+        bloat_cap_kbps = max(2500, int(source_kbps * 2.2))
+        video_max_kbps = bloat_cap_kbps if video_max_kbps is None else min(video_max_kbps, bloat_cap_kbps)
+    rate_args: list[str] = []
+    # Only cap VBV when needed (< 50 Mbps); huge caps (e.g. 1.9 GB on short clips) overflow x264's 32-bit VBV.
+    if video_max_kbps is not None and video_max_kbps < 50_000:
+        rate_args = ["-maxrate", f"{video_max_kbps}k", "-bufsize", f"{video_max_kbps * 2}k"]
     if hw_encoder == "h264_nvenc":
         vcodec_args = [
             "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", NVENC_CQ, "-b:v", "0",
@@ -335,6 +342,7 @@ async def transcode_to_mp4(
                 audio_codec=asset.audio_codec,
                 duration_seconds=asset.duration_seconds,
                 max_file_bytes=max_file_bytes,
+                source_video_bytes=asset.size_bytes,
                 hw_encoder=_enc,
                 width=asset.width,
                 height=asset.height,
@@ -688,6 +696,7 @@ async def merge_tracks_to_mp4_with_probe(
             audio_codec=audio_codec,
             duration_seconds=v_info.duration_seconds,
             max_file_bytes=max_file_bytes,
+            source_video_bytes=video_bytes,
             hw_encoder=enc,
             width=v_info.width,
             height=v_info.height,

@@ -783,8 +783,22 @@ async def test_instagram_ready_made_h264_outranks_same_size_vp9(tmp_path: Path) 
         async def discover_instagram(self, shortcode: str, deadline: Deadline) -> FastInstagramResult:
             return FastInstagramResult(shortcode=shortcode, items=[self.item], expected_count=1, count_verified=True)
 
-    def adapter(item: FastInstagramItem, heads: _Heads) -> InstagramAdapter:
-        ctx = ExtractionContext(ytdlp=None, gallerydl=None, downloader=heads, fast_api=_Fast(item), native_hevc=True)  # type: ignore[arg-type]
+    def adapter(
+        item: FastInstagramItem,
+        heads: _Heads,
+        *,
+        prefer_native_h264: bool = True,
+        file_cap_bytes: int | None = None,
+    ) -> InstagramAdapter:
+        ctx = ExtractionContext(
+            ytdlp=None,  # type: ignore[arg-type]
+            gallerydl=None,  # type: ignore[arg-type]
+            downloader=heads,  # type: ignore[arg-type]
+            fast_api=_Fast(item),  # type: ignore[arg-type]
+            native_hevc=True,
+            instagram_prefer_native_h264=prefer_native_h264,
+            file_cap_bytes=file_cap_bytes,
+        )
         return InstagramAdapter(ctx)
 
     def request(mode: DeliveryMode, job: int) -> ExtractionRequest:
@@ -796,39 +810,68 @@ async def test_instagram_ready_made_h264_outranks_same_size_vp9(tmp_path: Path) 
         )  # fmt: skip
 
     same_size = reel(dash("v720low", 720, 1280, 900.0), dash("v720", 720, 1280, 1400.0))
+    taller = reel(dash("v720", 720, 1280, 1400.0), dash("v1080", 1080, 1920, 2400.0))
+    cropped = reel(dash("v720", 1276, 718, 888.0), dash("v1080", 1916, 1078, 1193.0))
     rich = 2_100 * 1000 // 8 * 20  # a 20 s file at 2100 kbps: more bits than the 1400 kbps VP9 track
+    modest = 1_000 * 1000 // 8 * 20  # 1000 kbps: fewer bits than the 1400 kbps VP9 track
 
-    # Same resolution and not starved: the ready-made H.264 file is picked, so nothing is merged or re-encoded
-    # and Telegram may fetch it by URL.
-    heads = _Heads(head, rich)
-    media = adapter(same_size, heads)
-    manifest = await media.discover(request(DeliveryMode.MEDIA, 1), tmp_path, Deadline(5))
-    found = media.cache.peek(request(DeliveryMode.MEDIA, 1).job_id)
-    assert found is not None and heads.urls == [sources["prog_101"].url]
-    assert found.direct_telegram_ok is True and found.urls[0] == (sources["prog_101"].url, "mp4")
-    assert (manifest.items[0].width, manifest.items[0].height) == (720, 1280)
-    best = ranked_choices(manifest.items[0].candidate_formats)[0]
-    assert best.merge is False and best.video is not None and best.video.format_id == "prog_101"
-    assert (best.video.vcodec, best.video.filesize, best.video.tbr) == ("avc1", rich, 2100.0)
+    # Default Media mode (instagram_prefer_native_h264=True): same-res H.264 wins even with slightly fewer bits
+    # than VP9 DASH, AND 720p-class H.264 wins over 1080p VP9 to avoid slow CPU transcoding and enable direct URL.
+    for idx, (item, head_bytes, size_bytes, expected_dims) in enumerate(
+        (
+            (same_size, head, rich, (720, 1280)),
+            (same_size, head, modest, (720, 1280)),
+            (taller, head, modest, (720, 1280)),
+            (cropped, _mp4_head(1276, 718), rich, (1276, 718)),  # slight non-16:9 crop of 720p
+        ),
+        start=1,
+    ):
+        heads = _Heads(head_bytes, size_bytes)
+        media = adapter(item, heads, prefer_native_h264=True)
+        manifest = await media.discover(request(DeliveryMode.MEDIA, idx), tmp_path, Deadline(5))
+        found = media.cache.peek(request(DeliveryMode.MEDIA, idx).job_id)
+        assert found is not None and heads.urls == [sources["prog_101"].url]
+        assert found.direct_telegram_ok is True and found.urls[0] == (sources["prog_101"].url, "mp4")
+        assert (manifest.items[0].width, manifest.items[0].height) == expected_dims
+        order = ranked_choices(manifest.items[0].candidate_formats)
+        assert order[0].merge is False and order[0].video is not None and order[0].video.format_id == "prog_101"
+        assert order[0].video.vcodec == "avc1" and order[0].video.filesize == size_bytes
+        # Lower/equal-res DASH tracks remain available as fallbacks.
+        assert any(c.video is not None and c.video.format_id == "v720" for c in order[1:])
+
+    # Sub-720p progressive H.264 never downscales a 1080p Reel even when prefer_native_h264=True.
+    small_head = _mp4_head(480, 854)
+    order = ranked_choices(await adapter(taller, _Heads(small_head, rich))._size_progressive(taller, Deadline(5)))
+    assert order[0].video is not None and order[0].video.format_id == "v1080"
+
+    # An oversized progressive file (> file_cap_bytes) does not discard higher-res tracks.
+    capped = adapter(taller, _Heads(head, rich), prefer_native_h264=True, file_cap_bytes=rich - 1)
+    order = ranked_choices(await capped._size_progressive(taller, Deadline(5)))
+    assert order[0].video is not None and order[0].video.format_id == "v1080"
 
     # Original mode has no re-encode to avoid: no extra request, the VP9 source tracks stay the pick.
     heads = _Heads(head, rich)
-    original = adapter(same_size, heads)
-    manifest = await original.discover(request(DeliveryMode.ORIGINAL, 2), tmp_path, Deadline(5))
-    assert heads.urls == [] and ranked_choices(manifest.items[0].candidate_formats)[0].video.format_id == "v720"  # type: ignore[union-attr]
+    original = adapter(taller, heads)
+    manifest = await original.discover(request(DeliveryMode.ORIGINAL, 20), tmp_path, Deadline(5))
+    assert heads.urls == [] and ranked_choices(manifest.items[0].candidate_formats)[0].video.format_id == "v1080"  # type: ignore[union-attr]
 
-    # Never at a cost in quality: a progressive file carrying fewer bits than the VP9 track keeps today's pick,
-    # and so does anything that cannot be read (no head, no stated size, an unknown codec).
-    for reply in ((head, 1_000 * 1000 // 8 * 20), (head, None), (_mp4_head(720, 1280, b"xvid"), rich), (b"junk", rich)):
+    # Unreadable head, unknown codec, or missing size never replaces the ranking.
+    for reply in ((head, None), (_mp4_head(720, 1280, b"xvid"), rich), (b"junk", rich)):
         heads = _Heads(*reply)
         formats = await adapter(same_size, heads)._size_progressive(same_size, Deadline(5))
         assert formats == list(same_size.formats) and len(heads.urls) == 1
     heads.reply = None  # type: ignore[assignment]
     assert await adapter(same_size, heads)._size_progressive(same_size, Deadline(5)) == list(same_size.formats)
 
-    # A larger VP9 track still wins on resolution; the sized H.264 file becomes the first fallback below it.
-    taller = reel(dash("v720", 720, 1280, 1400.0), dash("v1080", 1080, 1920, 2400.0))
-    order = ranked_choices(await adapter(taller, _Heads(head, rich))._size_progressive(taller, Deadline(5)))
+    # Opt-out strict resolution-first mode (instagram_prefer_native_h264=False): starved same-res keeps VP9,
+    # and a larger VP9 track wins over 720p H.264 while placing H.264 as the first fallback below it.
+    heads = _Heads(head, modest)
+    assert await adapter(same_size, heads, prefer_native_h264=False)._size_progressive(same_size, Deadline(5)) == list(
+        same_size.formats
+    )
+    order = ranked_choices(
+        await adapter(taller, _Heads(head, rich), prefer_native_h264=False)._size_progressive(taller, Deadline(5))
+    )
     assert [(c.video.format_id, c.merge) for c in order[:3]] == [  # type: ignore[union-attr]
         ("v1080", True),
         ("prog_101", False),
@@ -841,6 +884,23 @@ async def test_instagram_ready_made_h264_outranks_same_size_vp9(tmp_path: Path) 
     native = reel(h264)
     assert await adapter(native, heads)._size_progressive(native, Deadline(5)) == list(native.formats)
     assert heads.urls == []
+
+    # VP9 transcode VBV guard caps low-bitrate clips so fallback re-encodes cannot bloat 3-4x.
+    from app.media.prepare import _transcode_encode_args
+
+    vp9_args = _transcode_encode_args(
+        video_codec="vp9",
+        audio_codec="aac",
+        duration_seconds=13.6,
+        max_file_bytes=49_000_000,
+        source_video_bytes=2_023_197,
+        width=1916,
+        height=1078,
+    )
+    maxrate = vp9_args[vp9_args.index("-maxrate") + 1]
+    assert maxrate == "2618k"
+    assert Settings(_env_file=None).instagram_prefer_native_h264 is True
+    assert Settings(_env_file=None, instagram_prefer_native_h264=False).instagram_prefer_native_h264 is False
 
 
 async def test_tiktok_alternate_audio_is_judged_by_its_header_first(

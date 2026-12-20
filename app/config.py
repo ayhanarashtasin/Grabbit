@@ -105,6 +105,7 @@ class Settings(BaseSettings):
     hosted_file_max_bytes: Annotated[int, Field(ge=1)] = 49_000_000
     local_file_max_bytes: Annotated[int, Field(ge=1)] = 1_900_000_000
     native_hevc: bool = True
+    instagram_prefer_native_h264: bool = True
     fast_api_enabled: bool = True
     direct_telegram_url: bool = True
     media_cache_ttl_seconds: Annotated[int, Field(ge=0, le=2_592_000)] = 1_209_600
