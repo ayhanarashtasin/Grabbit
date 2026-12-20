@@ -411,7 +411,7 @@ async def run(
         )
         await dp.start_polling(
             bot,
-            allowed_updates=["message", "callback_query"],
+            allowed_updates=["message", "channel_post", "callback_query"],
             handle_signals=handle_signals,
             polling_timeout=settings.polling_timeout_seconds,
         )

@@ -114,7 +114,13 @@ class TelegramNotifier:
         for attempt in (0, 1):
             try:
                 reply_to = ReplyParameters(message_id=job.origin_message_id, allow_sending_without_reply=True)
-                msg = await self._bot.send_message(job.chat_id, text, reply_markup=keyboard, reply_parameters=reply_to)
+                msg = await self._bot.send_message(
+                    job.chat_id,
+                    text,
+                    reply_markup=keyboard,
+                    reply_parameters=reply_to,
+                    disable_notification=job.chat_id < 0,
+                )
                 return msg.message_id
             except TelegramRetryAfter as exc:
                 if attempt == 1:

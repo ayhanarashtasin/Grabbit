@@ -722,6 +722,7 @@ class JobRunner:
             and manifest.platform is request.platform is Platform.INSTAGRAM
             and manifest.post_type is PostType.VIDEO
             and request.post_hint == "reel"
+            and request.owner_id > 0
             and request.chat_id == request.owner_id
             and request.owner_id in self.settings.instagram_reel_owner_ids
         )

@@ -440,6 +440,8 @@ class FakeSentMessage:
 
 
 class FakeBot:
+    id = 999_000
+
     def __init__(self) -> None:
         self._next_id = 100
         self.actions: list[tuple[int, Any]] = []

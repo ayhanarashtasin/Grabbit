@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from aiogram import BaseMiddleware
 from aiogram.types import Update
@@ -23,6 +23,7 @@ class Actor:
     chat_id: int
     chat_type: str
     username: str | None = None
+    update_kind: Literal["message", "channel_post", "callback_query"] = "message"
 
 
 def extract_actor(update: Update) -> Actor | None:
@@ -31,7 +32,28 @@ def extract_actor(update: Update) -> Actor | None:
         m = update.message
         if m.from_user is None:
             return None
-        return Actor(m.from_user.id, bool(m.from_user.is_bot), m.chat.id, str(m.chat.type), m.from_user.username)
+        return Actor(
+            m.from_user.id,
+            bool(m.from_user.is_bot),
+            m.chat.id,
+            str(m.chat.type),
+            m.from_user.username,
+            update_kind="message",
+        )
+    channel_post = getattr(update, "channel_post", None)
+    if channel_post is not None:
+        if str(channel_post.chat.type) != "channel" or channel_post.chat.id >= 0:
+            return None
+        if channel_post.from_user is not None and channel_post.from_user.is_bot:
+            return None
+        return Actor(
+            channel_post.chat.id,
+            False,
+            channel_post.chat.id,
+            "channel",
+            getattr(channel_post.chat, "username", None),
+            update_kind="channel_post",
+        )
     if update.callback_query is not None:
         cq = update.callback_query
         if cq.message is None:
@@ -42,6 +64,7 @@ def extract_actor(update: Update) -> Actor | None:
             cq.message.chat.id,
             str(cq.message.chat.type),
             cq.from_user.username,
+            update_kind="callback_query",
         )
     return None
 
@@ -64,12 +87,22 @@ class AuthMiddleware(BaseMiddleware):
         self._warned: set[int] = set()
 
     def is_authorized(self, actor: Actor) -> bool:
-        if actor.is_bot or actor.user_id <= 0:
+        if actor.is_bot:
+            return False
+        if actor.update_kind == "channel_post":
+            if self._private_only or actor.chat_type != "channel" or actor.chat_id >= 0:
+                return False
+            if not self._public_access:
+                return actor.chat_id in self._allowed or actor.chat_id in self._admins
+            return True
+        if actor.user_id <= 0:
             return False
         if not self._public_access and actor.user_id not in self._allowed and actor.user_id not in self._admins:
             return False
         if self._private_only:
             return actor.chat_type == "private" and actor.chat_id == actor.user_id
+        if actor.update_kind == "callback_query":
+            return actor.chat_type in {"private", "group", "supergroup", "channel"}
         return actor.chat_type in {"private", "group", "supergroup"}
 
     async def __call__(
@@ -92,16 +125,20 @@ class AuthMiddleware(BaseMiddleware):
                 )
             return None
 
-        is_admin = actor.user_id in self._admins
+        is_admin = actor.update_kind != "channel_post" and actor.user_id in self._admins
         lang: str | None = None
         if self._db is not None:
             try:
                 if not is_admin and await self._db.is_user_banned(actor.user_id):
                     return None
+                if actor.chat_type == "channel" and actor.chat_id != actor.user_id and not is_admin:
+                    if await self._db.is_user_banned(actor.chat_id):
+                        return None
                 banned = await self._db.touch_user(actor.user_id, actor.username)
                 if banned and not is_admin:
                     return None
-                lang = await self._db.get_language(actor.user_id)
+                lang_owner = actor.chat_id if actor.chat_type == "channel" else actor.user_id
+                lang = await self._db.get_language(lang_owner)
             except Exception as exc:
                 log_event(log, logging.WARNING, "user tracking/ban check failed", error_type=type(exc).__name__)
 

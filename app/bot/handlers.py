@@ -31,7 +31,7 @@ _CAP_MB = re.compile(r"([0-9]{1,4}(?:\.[0-9]{1,6})?)(?:\s*mb)?")
 
 
 def _is_group(message: Message) -> bool:
-    return message.chat.type in {"group", "supergroup"}
+    return message.chat.type in {"group", "supergroup", "channel"}
 
 
 def _message_urls(message: Message) -> list[str]:
@@ -178,7 +178,7 @@ async def cmd_ban(message: Message, command: CommandObject, ctx: AppContext, is_
     raw = (command.args or "").strip()
     try:
         target_id = int(raw)
-        if target_id <= 0:
+        if target_id == 0 or abs(target_id) >= 2**63:
             raise ValueError
     except ValueError:
         await message.answer(f"Usage: /{command.command} <user_id>")
@@ -365,4 +365,17 @@ def create_router() -> Router:
     r.message.register(cmd_original, F.text.regexp(r"^/orig(?:_|@|$)"))
     r.message.register(on_text, F.text | F.caption)
     r.message.register(on_other)  # catch-all: must stay last
+
+    # Channel posts: silent on normal posts & non-supported links, auto-download supported links,
+    # and support per-channel commands (/audio, /settings, /language, /maxcap, /enable, /disable, /cancel).
+    r.channel_post.register(cmd_start, CommandStart())
+    r.channel_post.register(cmd_language, Command("language", "lang", ignore_case=True))
+    r.channel_post.register(cmd_help, Command("help"))
+    r.channel_post.register(cmd_settings, Command("settings"))
+    r.channel_post.register(cmd_audio, Command("audio", ignore_case=True))
+    r.channel_post.register(cmd_maxcap, Command("maxcap", ignore_case=True))
+    r.channel_post.register(cmd_original_button, Command("enable", "disable", ignore_case=True))
+    r.channel_post.register(cmd_cancel, Command("cancel"))
+    r.channel_post.register(cmd_original, F.text.regexp(r"^/orig(?:_|@|$)"))
+    r.channel_post.register(on_text, F.text | F.caption)
     return r

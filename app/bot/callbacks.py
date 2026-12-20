@@ -78,8 +78,36 @@ async def _answer(cq: CallbackQuery, text: str | None = None, *, alert: bool = F
         log_event(log, logging.DEBUG, "callback answer failed", error_type=type(exc).__name__)
 
 
+async def _resolve_callback_owner(
+    cq: CallbackQuery, owner_id: int, *, is_admin: bool = False, lang: str | None = None
+) -> int | None:
+    """Return the effective owner id for a callback; in channels, require a channel or bot admin."""
+    msg = cq.message
+    if msg is None or str(getattr(msg.chat, "type", "")) != "channel":
+        return owner_id
+    if not is_admin:
+        allowed = False
+        bot = getattr(cq, "bot", None) or getattr(msg, "bot", None)
+        if bot is not None:
+            try:
+                member = await bot.get_chat_member(msg.chat.id, owner_id)
+                allowed = getattr(member, "status", None) in {"creator", "administrator"}
+            except Exception as exc:
+                log_event(log, logging.DEBUG, "channel admin check failed", error_type=type(exc).__name__)
+        if not allowed:
+            await _answer(cq, messages.tr(lang, "action_not_allowed", messages.ACTION_NOT_ALLOWED), alert=True)
+            return None
+    return msg.chat.id
+
+
 # --------------------------------------------------------------------------------------
-async def on_settings(cq: CallbackQuery, ctx: AppContext, owner_id: int, lang: str | None = None) -> None:
+async def on_settings(
+    cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
+    target_owner = await _resolve_callback_owner(cq, owner_id, is_admin=is_admin, lang=lang)
+    if target_owner is None:
+        return
+    owner_id = target_owner
     choice = (cq.data or "")[len(SETTINGS_PREFIX) :]
     if choice == "section:language":
         await _answer(cq)
@@ -128,7 +156,13 @@ async def on_settings(cq: CallbackQuery, ctx: AppContext, owner_id: int, lang: s
             log_event(log, logging.DEBUG, "settings message not edited", error_type=type(exc).__name__)
 
 
-async def on_language(cq: CallbackQuery, ctx: AppContext, owner_id: int) -> None:
+async def on_language(
+    cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
+    target_owner = await _resolve_callback_owner(cq, owner_id, is_admin=is_admin, lang=lang)
+    if target_owner is None:
+        return
+    owner_id = target_owner
     payload = (cq.data or "")[len(LANG_PREFIX) :]
     code, sep, source = payload.partition(":")
     if not sep or code not in SUPPORTED_LANGS or source not in {"start", "set", "pick"}:
@@ -183,15 +217,20 @@ async def on_soundtrack(
     )
 
 
-async def on_caption_view(cq: CallbackQuery, ctx: AppContext, owner_id: int, lang: str | None = None) -> None:
+async def on_caption_view(
+    cq: CallbackQuery, ctx: AppContext, owner_id: int, is_admin: bool = False, lang: str | None = None
+) -> None:
     data = cq.data or ""
     expanded = data.startswith(EXPAND_CAPTION_PREFIX)
     job_id = parse_job_callback(data, EXPAND_CAPTION_PREFIX if expanded else COLLAPSE_CAPTION_PREFIX)
     if job_id is None or not isinstance(cq.message, Message):
         await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
         return
+    target_owner = await _resolve_callback_owner(cq, owner_id, is_admin=is_admin, lang=lang)
+    if target_owner is None:
+        return
     try:
-        job = await authorize_job_callback(ctx.db, job_id, user_id=owner_id, chat_id=cq.message.chat.id)
+        job = await authorize_job_callback(ctx.db, job_id, user_id=target_owner, chat_id=cq.message.chat.id)
     except BotError as err:
         denied = err.code is ErrorCode.UNAUTHORIZED
         await _answer(
@@ -329,10 +368,13 @@ async def _follow_up(
     if cq.message is None:
         await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
         return
+    target_owner = await _resolve_callback_owner(cq, owner_id, is_admin=is_admin, lang=lang)
+    if target_owner is None:
+        return
     outcome = await trigger_follow_up(
         ctx,
         job_id=parse_job_callback(cq.data, prefix),
-        user_id=owner_id,
+        user_id=target_owner,
         chat_id=cq.message.chat.id,
         request_key=cq.id,  # fresh logical request id; a re-delivered callback becomes DUPLICATE
         original=original,

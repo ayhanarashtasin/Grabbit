@@ -2451,3 +2451,142 @@ async def test_open_validated_and_capture_x_post_block_symlinks_and_fifos(
             await capture_x_post("1234567890", ws, max_bytes=1_000_000, min_free_bytes=0, proxy=None, worker=None)
             == png_bytes
         )
+
+
+async def test_channel_post_auto_download_commands_and_admin_callbacks() -> None:
+    from aiogram.types import Chat, Update
+
+    from app.bot.middleware import ErrorBoundaryMiddleware
+    from app.main import build_dispatcher
+
+    chan_id = -100777888999
+    db = MemoryDatabase()
+    settings = Settings(
+        _env_file=None,
+        admin_user_ids="1",
+        public_access=True,
+        private_chat_only=False,
+    )
+    bot = FakeBot()
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    queue = JobQueue(db, max_queue_size=20, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    rl = RateLimiter(per_minute=6, per_day=20)
+    ctx = AppContext(settings=settings, db=db, queue=queue, notifier=notifier, rate_limiter=rl)  # type: ignore[arg-type]
+
+    # 1. AuthMiddleware: channel_post allowed in open mode (owner_id=chan_id, is_admin=False), blocked in DM-only/private/banned.
+    def _chan_upd(text: str, msg_id: int, cid: int = chan_id) -> Update:
+        return Update(
+            update_id=msg_id,
+            channel_post=Message(
+                message_id=msg_id,
+                date=datetime.now(UTC),
+                chat=Chat(id=cid, type="channel", title="News", username="newschan"),
+                text=text,
+            ),
+        )
+
+    async def _capture(event: Any, data: dict[str, Any]) -> tuple[int, bool]:
+        return data["owner_id"], data["is_admin"]
+
+    mw_open = auth.AuthMiddleware([], admin_user_ids=[1], private_only=False, public_access=True, db=db)  # type: ignore[arg-type]
+    mw_dm = auth.AuthMiddleware([], admin_user_ids=[1], private_only=True, public_access=True, db=db)  # type: ignore[arg-type]
+    mw_priv = auth.AuthMiddleware([42], admin_user_ids=[1], private_only=False, public_access=False, db=db)  # type: ignore[arg-type]
+
+    assert await mw_open(_capture, _chan_upd("hi", 1), {}) == (chan_id, False)
+    assert await mw_dm(_capture, _chan_upd("hi", 2), {}) is None
+    assert await mw_priv(_capture, _chan_upd("hi", 3), {}) is None
+
+    # Channel banning works cleanly via negative channel id.
+    await db.set_user_banned(chan_id, True)
+    assert await mw_open(_capture, _chan_upd("hi", 4), {}) is None
+    await db.set_user_banned(chan_id, False)
+
+    # 2. Full aiogram Dispatcher routing for real Update(channel_post=...)!
+    dp = build_dispatcher(settings, ctx)
+    # Normal channel posts, non-supported URLs, and admin-only /stats are silently ignored (zero sends, zero jobs).
+    for idx, text in enumerate(("Breaking news!", "https://example.com/article", "/stats"), start=10):
+        await dp.feed_update(bot, _chan_upd(text, idx))  # type: ignore[arg-type]
+    assert queue.waiting_count == 0
+    assert bot.sent_messages == []
+
+    # Supported link in a channel post auto-downloads and sends a SILENT status message replying to the post.
+    x_url = "https://x.com/user/status/1234567890"
+    await dp.feed_update(bot, _chan_upd(f"Watch this {x_url}", 20))  # type: ignore[arg-type]
+    assert queue.waiting_count == 1
+    job = next(iter(db.jobs.values()))
+    assert job.owner_id == chan_id
+    assert job.chat_id == chan_id
+    assert job.origin_message_id == 20
+    assert job.original_url == x_url
+    assert bot.sent_messages[-1]["chat_id"] == chan_id
+    assert bot.sent_messages[-1]["disable_notification"] is True
+    assert bot.sent_messages[-1]["reply_parameters"].message_id == 20
+
+    # /audio <link> in a channel post queues an audio_only job for the channel.
+    tt_url = "https://www.tiktok.com/@u/video/7123456789"
+    await dp.feed_update(bot, _chan_upd(f"/audio {tt_url}", 21))  # type: ignore[arg-type]
+    assert queue.waiting_count == 2
+    audio_job = next(j for j in db.jobs.values() if j.origin_message_id == 21)
+    assert audio_job.audio_only is True and audio_job.owner_id == chan_id and audio_job.chat_id == chan_id
+
+    # 3. Channel callbacks: non-admin subscribers are blocked; channel admins mutate channel settings & trigger follow-ups.
+    member_roles = {555: "administrator", 666: "member"}
+
+    class _RoleBot:
+        async def get_chat_member(self, chat_id: int, user_id: int) -> Any:
+            return SimpleNamespace(status=member_roles.get(user_id, "left"))
+
+    chan_msg = _DummyMessage(user_id=chan_id, message_id=30)
+    chan_msg.chat = SimpleNamespace(id=chan_id, type="channel")
+
+    # Non-admin subscriber (666) cannot change channel settings or language.
+    cq_sub = _DummyCallback(user_id=666, data="set:view:simple", message=chan_msg, cq_id="sub1")
+    cq_sub.bot = _RoleBot()  # type: ignore[attr-defined]
+    await callbacks.on_settings(cq_sub, ctx, owner_id=666)  # type: ignore[arg-type]
+    assert cq_sub.answered[-1] == (messages.ACTION_NOT_ALLOWED, True)
+    assert await db.get_post_view(chan_id) is PostView.DETAIL
+
+    # Channel admin (555) updates channel settings & language — stored under chan_id, NOT 555!
+    cq_adm = _DummyCallback(user_id=555, data="set:view:simple", message=chan_msg, cq_id="adm1")
+    cq_adm.bot = _RoleBot()  # type: ignore[attr-defined]
+    await callbacks.on_settings(cq_adm, ctx, owner_id=555)  # type: ignore[arg-type]
+    assert await db.get_post_view(chan_id) is PostView.SIMPLE
+    assert await db.get_post_view(555) is PostView.DETAIL
+
+    cq_lang = _DummyCallback(user_id=555, data="lang:es:pick", message=chan_msg, cq_id="adm2")
+    cq_lang.bot = _RoleBot()  # type: ignore[attr-defined]
+    await callbacks.on_language(cq_lang, ctx, owner_id=555)  # type: ignore[arg-type]
+    assert await db.get_language(chan_id) == "es"
+    assert await db.get_language(555) is None
+
+    # Channel caption button: subscriber blocked, channel admin enqueues caption_only job owned by chan_id.
+    await db.transition(job.id, JobState.RUNNING)
+    await db.transition(job.id, JobState.PREPARING, expected_count=1)
+    await db.transition(job.id, JobState.UPLOADING)
+    await db.record_delivery(job.id, 0, [0], "sent", [701])
+    await db.transition(job.id, JobState.COMPLETED)
+
+    cq_cap_sub = _DummyCallback(user_id=666, data=keyboards.CAPTION_PREFIX + job.id, message=chan_msg, cq_id="cap-s")
+    cq_cap_sub.bot = _RoleBot()  # type: ignore[attr-defined]
+    await callbacks.on_caption(cq_cap_sub, ctx, owner_id=666)  # type: ignore[arg-type]
+    assert cq_cap_sub.answered[-1] == (messages.ACTION_NOT_ALLOWED, True)
+    assert queue.waiting_count == 2
+
+    cq_cap_adm = _DummyCallback(user_id=555, data=keyboards.CAPTION_PREFIX + job.id, message=chan_msg, cq_id="cap-a")
+    cq_cap_adm.bot = _RoleBot()  # type: ignore[attr-defined]
+    await callbacks.on_caption(cq_cap_adm, ctx, owner_id=555)  # type: ignore[arg-type]
+    assert queue.waiting_count == 3
+    cap_jobs = [j for j in db.jobs.values() if j.caption_only]
+    assert len(cap_jobs) == 1 and cap_jobs[0].owner_id == chan_id and cap_jobs[0].chat_id == chan_id
+
+    # 4. ErrorBoundaryMiddleware answers channel callback errors via alert instead of posting to the channel.
+    eb = ErrorBoundaryMiddleware()
+    err_cq = _DummyCallback(user_id=555, data="x", message=chan_msg, cq_id="err1")
+
+    async def _boom(event: Any, data: dict[str, Any]) -> None:
+        raise BotError(ErrorCode.INTERNAL_ERROR)
+
+    sent_before = len(bot.sent_messages)
+    await eb(_boom, SimpleNamespace(message=None, channel_post=None, callback_query=err_cq), {"bot": bot})  # type: ignore[arg-type]
+    assert len(bot.sent_messages) == sent_before
+    assert err_cq.answered[-1][1] is True
