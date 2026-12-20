@@ -447,6 +447,7 @@ class FakeBot:
         self.actions: list[tuple[int, Any]] = []
         self.sent_messages: list[dict[str, Any]] = []
         self.edited_messages: list[dict[str, Any]] = []
+        self.edited_media: list[dict[str, Any]] = []
         self.deleted_messages: list[tuple[int, int]] = []
         self.sent_videos: list[dict[str, Any]] = []
         self.sent_photos: list[dict[str, Any]] = []
@@ -475,6 +476,10 @@ class FakeBot:
     async def edit_message_text(self, text: str, **kwargs: Any) -> FakeSentMessage:
         self.edited_messages.append({"text": text, **kwargs})
         return FakeSentMessage(message_id=kwargs.get("message_id", 0))
+
+    async def edit_message_media(self, *, media: Any, **kwargs: Any) -> bool:
+        self.edited_media.append({"media": media, **kwargs})
+        return True
 
     async def delete_message(self, chat_id: int, message_id: int) -> bool:
         self.deleted_messages.append((chat_id, message_id))

@@ -15,9 +15,10 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import InlineKeyboardMarkup, ReplyParameters
 
 from app.bot import messages
+from app.bot.context import InlineTarget
 from app.bot.keyboards import retry_keyboard
 from app.bot.messages import FinalReport
-from app.core.contracts import JobRecord
+from app.core.contracts import JobRecord, JobState
 from app.logging_setup import log_event
 from app.storage.db import Database
 
@@ -41,12 +42,14 @@ class TelegramNotifier:
         min_interval: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
         sleep=asyncio.sleep,
+        inline_targets: dict[str, InlineTarget] | None = None,
     ) -> None:
         self._bot = bot
         self._db = db
         self._min_interval = min_interval
         self._clock = clock
         self._sleep = sleep
+        self._inline_targets = inline_targets if inline_targets is not None else {}
         self._states: dict[str, _Status] = {}
 
     def _state(self, job_id: str) -> _Status:
@@ -63,6 +66,8 @@ class TelegramNotifier:
         await self.status(job, messages.fetching_text(job))
 
     async def status(self, job: JobRecord, text: str) -> None:
+        if job.id in self._inline_targets:
+            return  # Inline placeholder stays in place until edit_message_media or final error.
         text = messages.localize_status(text, await self._lang(job.owner_id))
         st = self._state(job.id)
         async with st.lock:  # ack() and the runner's first update can race: serialise per job
@@ -83,8 +88,16 @@ class TelegramNotifier:
 
     async def finish(self, job: JobRecord, report: FinalReport) -> None:
         lang = await self._lang(job.owner_id)
-        st = self._state(job.id)
         text = messages.final_text(report, lang=lang)
+        target = self._inline_targets.pop(job.id, None)
+        if target is not None:
+            self._states.pop(job.id, None)
+            if target.media_edited or report.state is JobState.COMPLETED or not text:
+                return
+            with contextlib.suppress(TelegramAPIError):
+                await self._bot.edit_message_text(text, inline_message_id=target.inline_message_id, reply_markup=None)
+            return
+        st = self._state(job.id)
         if text is not None and report.batch is not None:
             text = f"Link {report.batch.number} of {report.batch.total}: {text}"
         keyboard = retry_keyboard(job.id, lang=lang) if report.retry_offered else None

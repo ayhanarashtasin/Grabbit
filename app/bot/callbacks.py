@@ -12,24 +12,29 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, Message
 
 from app.bot import messages
 from app.bot.context import AppContext
 from app.bot.i18n import LANGUAGE_LABELS, SUPPORTED_LANGS, t
+from app.bot.inline import build_input_media
 from app.bot.keyboards import (
     CAPTION_PREFIX,
     COLLAPSE_CAPTION_PREFIX,
     EXPAND_CAPTION_PREFIX,
+    INLINE_NAV_PREFIX,
+    INLINE_WAIT_DATA,
     LANG_PREFIX,
     ORIGINAL_PREFIX,
     RETRY_PREFIX,
     SETTINGS_PREFIX,
     SOUNDTRACK_PREFIX,
     caption_view_keyboard,
+    inline_carousel_keyboard,
     language_keyboard,
+    parse_inline_nav,
     parse_job_callback,
     settings_keyboard,
 )
@@ -260,6 +265,39 @@ async def on_caption_view(
     await _answer(cq)
 
 
+async def on_inline_wait(cq: CallbackQuery) -> None:
+    await _answer(cq, "Grabbing media, please wait...")
+
+
+async def on_inline_nav(cq: CallbackQuery, bot: Bot, ctx: AppContext, lang: str | None = None) -> None:
+    parsed = parse_inline_nav(cq.data)
+    inline_msg_id = cq.inline_message_id
+    if parsed is None or not inline_msg_id:
+        await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
+        return
+    platform, mode, post_id, idx = parsed
+    cached = await ctx.db.get_media_cache(platform, post_id, mode)
+    if cached is None or not cached.items:
+        await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
+        return
+    items = sorted(cached.items, key=lambda i: i.position)
+    if idx >= len(items):
+        await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
+        return
+    kb = inline_carousel_keyboard(platform, mode, post_id, idx, len(items))
+    try:
+        await bot.edit_message_media(
+            inline_message_id=inline_msg_id,
+            media=build_input_media(items[idx], f"{idx + 1} / {len(items)}"),
+            reply_markup=kb,
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in exc.message.lower():
+            await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
+            return
+    await _answer(cq)
+
+
 async def on_unknown(cq: CallbackQuery, lang: str | None = None) -> None:
     await _answer(cq, messages.tr(lang, "action_expired", messages.ACTION_EXPIRED))
 
@@ -420,5 +458,7 @@ def create_router() -> Router:
     r.callback_query.register(on_caption, F.data.startswith(CAPTION_PREFIX))
     r.callback_query.register(on_soundtrack, F.data.startswith(SOUNDTRACK_PREFIX))
     r.callback_query.register(on_caption_view, F.data.startswith((EXPAND_CAPTION_PREFIX, COLLAPSE_CAPTION_PREFIX)))
+    r.callback_query.register(on_inline_wait, F.data == INLINE_WAIT_DATA)
+    r.callback_query.register(on_inline_nav, F.data.startswith(INLINE_NAV_PREFIX))
     r.callback_query.register(on_unknown)  # catch-all: must stay last
     return r

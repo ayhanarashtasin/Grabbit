@@ -29,9 +29,9 @@ from aiogram.methods import GetUpdates, TelegramMethod
 from aiogram.types import BotCommand, ReplyParameters
 from aiohttp import TCPConnector
 
-from app.bot import callbacks, handlers, messages
+from app.bot import callbacks, handlers, inline, messages
 from app.bot.auth import AuthMiddleware
-from app.bot.context import AppContext
+from app.bot.context import AppContext, InlineTarget
 from app.bot.keyboards import retry_keyboard
 from app.bot.middleware import ErrorBoundaryMiddleware
 from app.bot.notifier import TelegramNotifier
@@ -143,6 +143,7 @@ def build_dispatcher(settings: Settings, ctx: AppContext) -> Dispatcher:
     dp.update.outer_middleware(ErrorBoundaryMiddleware())
     dp["ctx"] = ctx
     dp.include_router(callbacks.create_router())
+    dp.include_router(inline.create_router())
     dp.include_router(handlers.create_router())
     return dp
 
@@ -165,6 +166,8 @@ async def recover_on_startup(db: Database, workspaces: WorkspaceManager) -> Reco
 async def notify_interrupted(bot: Bot, jobs: list[JobRecord]) -> None:
     """Tell affected users about jobs interrupted by a restart. Best effort."""
     for job in jobs:
+        if job.origin_message_id <= 0:
+            continue  # Inline staging job; no user message in the staging channel to reply to.
         text = messages.final_text(
             messages.FinalReport(state=job.state, original_url=job.original_url, delivered=job.delivered_count)
         )
@@ -345,8 +348,11 @@ async def run(
     session = bot.session
     assert isinstance(session, TrackingSession)
     extractor = extractor or build_extraction_backend(settings)
-    notifier = TelegramNotifier(bot, db, min_interval=settings.status_edit_min_interval_seconds)
-    deliverer = TelegramDeliverer(bot, db, settings, workspaces)
+    inline_targets: dict[str, InlineTarget] = {}
+    notifier = TelegramNotifier(
+        bot, db, min_interval=settings.status_edit_min_interval_seconds, inline_targets=inline_targets
+    )
+    deliverer = TelegramDeliverer(bot, db, settings, workspaces, inline_targets=inline_targets)
     queue = JobQueue(
         db,
         max_queue_size=settings.max_queue_size,
@@ -365,6 +371,7 @@ async def run(
         rate_limiter=rate_limiter,
         workspaces=workspaces,
         extra_hosts=parse_hosts_config(settings.extra_allowed_hosts),
+        inline_targets=inline_targets,
     )
     dp = build_dispatcher(settings, ctx)
 
@@ -411,7 +418,7 @@ async def run(
         )
         await dp.start_polling(
             bot,
-            allowed_updates=["message", "channel_post", "callback_query"],
+            allowed_updates=["message", "channel_post", "callback_query", "inline_query", "chosen_inline_result"],
             handle_signals=handle_signals,
             polling_timeout=settings.polling_timeout_seconds,
         )

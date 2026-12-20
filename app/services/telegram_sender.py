@@ -55,7 +55,9 @@ from aiogram.types import (
     ReplyParameters,
 )
 
-from app.bot.keyboards import media_keyboard
+from app.bot.context import InlineTarget
+from app.bot.inline import INLINE_CAPTION_LIMIT, build_input_media
+from app.bot.keyboards import inline_carousel_keyboard, media_keyboard
 from app.bot.messages import original_link_line
 from app.config import Settings
 from app.core.contracts import (
@@ -211,12 +213,14 @@ class TelegramDeliverer:
         workspaces: WorkspaceManager,
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        inline_targets: dict[str, InlineTarget] | None = None,
     ) -> None:
         self._bot = bot
         self._db = db
         self._s = settings
         self._ws = workspaces
         self._sleep = sleep
+        self.inline_targets = inline_targets if inline_targets is not None else {}
         self._file_ids: OrderedDict[FileKey, tuple[str, float]] = OrderedDict()
         self._delivered_cache: OrderedDict[str, list[CachedMediaItem]] = OrderedDict()
         self._screenshot_slot = asyncio.Semaphore(1)  # one-shot browser processes, one at a time
@@ -274,6 +278,7 @@ class TelegramDeliverer:
             log_event(log, logging.INFO, "item not deliverable", job_id=job.id, position=r.position, code=r.code.value)
 
         stop = False
+        is_inline = job.id in self.inline_targets
         lang = await self._db.get_language(job.owner_id)
         soundtrack = (
             job.platform is Platform.TIKTOK
@@ -283,7 +288,7 @@ class TelegramDeliverer:
         )
         keyboard = (
             None
-            if plan.link_message
+            if (is_inline or plan.link_message)
             else media_keyboard(job, original=plan.button_on_media, soundtrack=soundtrack, lang=lang)
         )
         for batch_index, step in enumerate(plan.steps):
@@ -296,13 +301,15 @@ class TelegramDeliverer:
             captured += res.cached_items
             stop = res.abort
 
-        if plan.link_message and acc.confirmed:
+        if not is_inline and plan.link_message and acc.confirmed:
             await self._send_link_text(job, plan.link_message, plan.button_on_link, acc)
-        if plan.overflow_quote and acc.confirmed:
+        if not is_inline and plan.overflow_quote and acc.confirmed:
             await self._send_overflow_quote(job, plan.overflow_quote, acc)
         outcome = self._outcome(acc, len(result.assets))
         if outcome.completeness is Completeness.COMPLETE:
             self._remember_delivered(job.id, captured, len(result.assets))
+        elif is_inline and captured:
+            self._remember_delivered(job.id, captured, len(captured))
         return outcome
 
     async def deliver_cached(self, job: JobRecord, cached: CachedPost) -> DeliveryOutcome | None:
@@ -315,6 +322,27 @@ class TelegramDeliverer:
         if not self.can_reuse_cached_media(job, cached):
             return None
         items = sorted(cached.items, key=lambda i: i.position)
+        target = self.inline_targets.get(job.id)
+        if target is not None:
+            positions = [i.position for i in items]
+            edited = await self._edit_inline(
+                target,
+                items,
+                url=job.original_url,
+                platform=job.platform,
+                mode=job.delivery_mode,
+                carousel_cached=True,
+            )
+            if edited is None:
+                return None  # stale file_id -> caller evicts cache and extracts fresh
+            res = (
+                StepResult("sent")
+                if edited
+                else StepResult("failed", code=ErrorCode.UPLOAD_FAILED, abort=True)
+            )
+            acc = _Accumulator()
+            await self._record_batch(job, 0, positions, res, acc)
+            return self._outcome(acc, len(items))
         batches = chunk(items)
         has_photo = any(i.kind is ItemKind.PHOTO for i in items)
         attribution = plan_attribution(
@@ -447,8 +475,9 @@ class TelegramDeliverer:
         )
         positions = [i.position for i in ordered]
         specs = [SendItem(SendAs.VIDEO, i.url, i.width, i.height, i.duration) for i in ordered]
+        is_inline = job.id in self.inline_targets
         lang = await self._db.get_language(job.owner_id)
-        keyboard = None if attribution.link_message else media_keyboard(job, original=False, lang=lang)
+        keyboard = None if (is_inline or attribution.link_message) else media_keyboard(job, original=False, lang=lang)
         try:
             sent = await self._send_batch(
                 job,
@@ -497,11 +526,73 @@ class TelegramDeliverer:
                     )
                 )
         self._remember_delivered(job.id, captured, len(ordered))
-        if attribution.link_message:
+        if not is_inline and attribution.link_message:
             await self._send_link_text(job, attribution.link_message, attribution.button_on_link, acc)
-        if attribution.overflow_quote:
+        if not is_inline and attribution.overflow_quote:
             await self._send_overflow_quote(job, attribution.overflow_quote, acc)
         return self._outcome(acc, len(ordered))
+
+    async def finalize_inline(
+        self, job: JobRecord, items: Sequence[CachedMediaItem] | None, *, carousel_cached: bool
+    ) -> bool:
+        """Swap an inline placeholder message with the staged media's file_id."""
+        target = self.inline_targets.get(job.id)
+        if target is None or target.media_edited:
+            return True
+        if not items:
+            return False
+        edited = await self._edit_inline(
+            target,
+            items,
+            url=job.original_url,
+            platform=job.platform,
+            mode=job.delivery_mode,
+            carousel_cached=carousel_cached,
+        )
+        return bool(edited)
+
+    async def _edit_inline(
+        self,
+        target: InlineTarget,
+        items: Sequence[CachedMediaItem],
+        *,
+        url: str,
+        platform: Platform,
+        mode: DeliveryMode,
+        carousel_cached: bool,
+    ) -> bool | None:
+        ordered = sorted(items, key=lambda i: i.position)
+        total = len(ordered)
+        caption = (f"1 / {total}\n{original_link_line(url)}" if total > 1 else original_link_line(url))[
+            :INLINE_CAPTION_LIMIT
+        ]
+        kb = (
+            inline_carousel_keyboard(platform, mode, target.post_id, 0, total)
+            if (carousel_cached and total > 1 and target.post_id and not target.is_story)
+            else None
+        )
+        media = build_input_media(ordered[0], caption)
+        try:
+            await self._with_flood_wait(
+                lambda: self._bot.edit_message_media(
+                    inline_message_id=target.inline_message_id, media=media, reply_markup=kb
+                )
+            )
+        except TelegramBadRequest as exc:
+            msg = exc.message.lower()
+            if "message is not modified" in msg:
+                target.media_edited = True
+                return True
+            if "message_id_invalid" in msg or "message to edit not found" in msg:
+                target.media_edited = True
+                return False
+            log_event(log, logging.WARNING, "inline edit_message_media rejected", error=exc.message[:120])
+            return None
+        except TelegramAPIError as exc:
+            log_event(log, logging.WARNING, "inline edit_message_media failed", error_type=type(exc).__name__)
+            return None
+        target.media_edited = True
+        return True
 
     async def _send_batch(
         self,
@@ -515,7 +606,11 @@ class TelegramDeliverer:
         caption_link: CaptionLink | None = None,
     ) -> list[Message]:
         """Send one batch of uploads, Telegram file IDs, or video URLs."""
-        reply = ReplyParameters(message_id=job.origin_message_id, allow_sending_without_reply=True) if first else None
+        reply = (
+            ReplyParameters(message_id=job.origin_message_id, allow_sending_without_reply=True)
+            if first and job.origin_message_id > 0
+            else None
+        )
         timeout = self._s.upload_timeout_seconds
         common: dict[str, Any] = {"chat_id": job.chat_id, "request_timeout": timeout}
         if reply is not None:

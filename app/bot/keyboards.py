@@ -23,7 +23,14 @@ EXPAND_CAPTION_PREFIX = "expand-caption:"
 COLLAPSE_CAPTION_PREFIX = "collapse-caption:"
 SETTINGS_PREFIX = "set:"
 LANG_PREFIX = "lang:"
+INLINE_WAIT_DATA = "inl:wait"
+INLINE_NAV_PREFIX = "inl:"
 _JOB_ID = re.compile(r"^[0-9a-f]{32}$")
+_INLINE_NAV = re.compile(r"^inl:([tix]):([mo]):([A-Za-z0-9_-]{1,48}):(\d{1,2})$")
+_PLATFORM_CODES = {Platform.TIKTOK: "t", Platform.INSTAGRAM: "i", Platform.X: "x"}
+_CODES_PLATFORM = {v: k for k, v in _PLATFORM_CODES.items()}
+_MODE_CODES = {DeliveryMode.MEDIA: "m", DeliveryMode.ORIGINAL: "o"}
+_CODES_MODE = {v: k for k, v in _MODE_CODES.items()}
 
 
 def original_data(job_id: str) -> str:
@@ -32,6 +39,38 @@ def original_data(job_id: str) -> str:
 
 def retry_data(job_id: str) -> str:
     return RETRY_PREFIX + job_id
+
+
+def inline_wait_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="Grabbing...", callback_data=INLINE_WAIT_DATA)]]
+    )
+
+
+def inline_carousel_keyboard(
+    platform: Platform, mode: DeliveryMode, post_id: str, index: int, total: int
+) -> InlineKeyboardMarkup | None:
+    if total <= 1:
+        return None
+    p = _PLATFORM_CODES[platform]
+    m = _MODE_CODES[mode]
+    buttons: list[InlineKeyboardButton] = []
+    if index > 0:
+        buttons.append(InlineKeyboardButton(text="‹ Prev", callback_data=f"inl:{p}:{m}:{post_id}:{index - 1}"))
+    buttons.append(InlineKeyboardButton(text=f"{index + 1}/{total}", callback_data=f"inl:{p}:{m}:{post_id}:{index}"))
+    if index < total - 1:
+        buttons.append(InlineKeyboardButton(text="Next ›", callback_data=f"inl:{p}:{m}:{post_id}:{index + 1}"))
+    if any(len(b.callback_data.encode("utf-8")) > 64 for b in buttons if b.callback_data):
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[buttons])
+
+
+def parse_inline_nav(data: str | None) -> tuple[Platform, DeliveryMode, str, int] | None:
+    """Parse `inl:<p>:<m>:<post_id>:<index>` or return None if malformed."""
+    match = _INLINE_NAV.fullmatch(data or "")
+    if not match:
+        return None
+    return _CODES_PLATFORM[match[1]], _CODES_MODE[match[2]], match[3], int(match[4])
 
 
 def parse_job_callback(data: str | None, prefix: str) -> str | None:

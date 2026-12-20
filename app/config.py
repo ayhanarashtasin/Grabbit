@@ -91,6 +91,8 @@ class Settings(BaseSettings):
     # --- Telegram API profile --------------------------------------------------------
     bot_api_mode: Literal["hosted", "local"] = "hosted"
     local_bot_api_url: str = "http://127.0.0.1:8081"
+    # Optional private channel/chat ID (bot must be admin) used to stage uncached inline-mode uploads.
+    inline_cache_chat_id: int | None = None
 
     # --- delivery / queue / rate limiting --------------------------------------------
     default_delivery_mode: DeliveryMode = DeliveryMode.MEDIA
@@ -163,6 +165,11 @@ class Settings(BaseSettings):
     @classmethod
     def _parse_hosts(cls, v: object) -> list[str]:
         return _csv_strs(v)
+
+    @field_validator("inline_cache_chat_id", mode="before")
+    @classmethod
+    def _parse_optional_chat_id(cls, v: object) -> object:
+        return None if v is None or (isinstance(v, str) and not v.strip()) else v
 
     @field_validator("log_level")
     @classmethod
@@ -265,6 +272,9 @@ class Settings(BaseSettings):
 
         if self.bot_api_mode == "local" and not self.local_bot_api_url.startswith(("http://", "https://")):
             problems.append("LOCAL_BOT_API_URL must be an http(s) URL when BOT_API_MODE=local")
+
+        if self.inline_cache_chat_id == 0:
+            problems.append("INLINE_CACHE_CHAT_ID must be a non-zero Telegram chat ID")
 
         if self.worker_mode == "remote":
             if not self.worker_url.startswith(("http://", "https://")):

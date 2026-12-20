@@ -17,6 +17,14 @@ from app.storage.db import Database
 
 
 @dataclass
+class InlineTarget:
+    inline_message_id: str
+    post_id: str | None = None
+    is_story: bool = False
+    media_edited: bool = False
+
+
+@dataclass
 class AppContext:
     settings: Settings
     db: Database
@@ -25,6 +33,7 @@ class AppContext:
     rate_limiter: RateLimiter = field(default_factory=RateLimiter)
     workspaces: WorkspaceManager | None = None
     extra_hosts: dict[str, Platform] = field(default_factory=dict)
+    inline_targets: dict[str, InlineTarget] = field(default_factory=dict)
 
     async def enqueue(
         self,
@@ -40,6 +49,7 @@ class AppContext:
         inline_photos: bool | None = None,
         audio_only: bool = False,
         caption_only: bool = False,
+        inline_target: InlineTarget | None = None,
     ) -> SubmitResult:
         """Create a job for an already-validated URL and try to reserve a queue slot."""
         resolved_inline = await self.db.inline_photos_enabled(owner_id) if inline_photos is None else inline_photos
@@ -58,7 +68,12 @@ class AppContext:
             caption_only=caption_only,
             post_view=post_view,
         )
-        return await self.queue.submit(job, request, validated)
+        if inline_target is not None:
+            self.inline_targets[job.id] = inline_target
+        result = await self.queue.submit(job, request, validated)
+        if inline_target is not None and result.status.value != "accepted":
+            self.inline_targets.pop(job.id, None)
+        return result
 
     async def enqueue_batch(
         self,

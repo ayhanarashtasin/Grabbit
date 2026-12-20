@@ -57,7 +57,9 @@ def extract_actor(update: Update) -> Actor | None:
     if update.callback_query is not None:
         cq = update.callback_query
         if cq.message is None:
-            return None
+            if not getattr(cq, "inline_message_id", None):
+                return None
+            return Actor(cq.from_user.id, bool(cq.from_user.is_bot), cq.from_user.id, "inline", cq.from_user.username)
         return Actor(
             cq.from_user.id,
             bool(cq.from_user.is_bot),
@@ -66,6 +68,12 @@ def extract_actor(update: Update) -> Actor | None:
             cq.from_user.username,
             update_kind="callback_query",
         )
+    iq = getattr(update, "inline_query", None)
+    if iq is not None:
+        return Actor(iq.from_user.id, bool(iq.from_user.is_bot), iq.from_user.id, "inline", iq.from_user.username)
+    cir = getattr(update, "chosen_inline_result", None)
+    if cir is not None:
+        return Actor(cir.from_user.id, bool(cir.from_user.is_bot), cir.from_user.id, "inline", cir.from_user.username)
     return None
 
 
@@ -102,8 +110,8 @@ class AuthMiddleware(BaseMiddleware):
         if self._private_only:
             return actor.chat_type == "private" and actor.chat_id == actor.user_id
         if actor.update_kind == "callback_query":
-            return actor.chat_type in {"private", "group", "supergroup", "channel"}
-        return actor.chat_type in {"private", "group", "supergroup"}
+            return actor.chat_type in {"private", "group", "supergroup", "channel", "inline"}
+        return actor.chat_type in {"private", "group", "supergroup", "inline"}
 
     async def __call__(
         self,

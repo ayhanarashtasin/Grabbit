@@ -203,6 +203,11 @@ class JobRunner:
             self._raise_if_cancelled(handle)
         ctx.resolved_post_id = validated.post_id
         ctx.resolved_post_hint = validated.post_hint
+        inline_targets = getattr(self.deliverer, "inline_targets", None)
+        target = inline_targets.get(job_id) if isinstance(inline_targets, dict) else None
+        if target is not None:
+            target.post_id = ctx.resolved_post_id
+            target.is_story = ctx.resolved_post_hint == "story"
         if job.caption_only:
             await self._deliver_caption(handle, validated, workspace, ctx)
             return
@@ -345,11 +350,13 @@ class JobRunner:
                 ctx.direct_url = True
                 total_items = ctx.expected_count or len(direct_outcome.confirmed_positions)
                 ctx.state = _decide_direct_state(total_items, direct_outcome)
+                cached_ok, items = False, None
                 if ctx.state is JobState.FAILED:
                     code = next(iter(direct_outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED)
                     ctx.error = BotError(code)
                 elif ctx.state is JobState.COMPLETED:
-                    await self._store_media_cache(job, ctx, expected=ctx.expected_count)
+                    cached_ok, items = await self._store_media_cache(job, ctx, expected=ctx.expected_count)
+                await self._finalize_inline(job, ctx, items, carousel_cached=cached_ok)
                 return
 
             self._raise_if_cancelled(handle)
@@ -372,11 +379,15 @@ class JobRunner:
             finally:
                 ctx.telegram_s = round(time.monotonic() - start, 1)
             ctx.state = decide_final_state(ctx.result, ctx.outcome)
+            cached_ok, items = False, None
             if ctx.state is JobState.FAILED:
                 code = next(iter(ctx.outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED)
                 ctx.error = BotError(code)
             elif ctx.state is JobState.COMPLETED and ctx.result.completeness == "complete":
-                await self._store_media_cache(job, ctx, expected=ctx.result.expected_count)
+                cached_ok, items = await self._store_media_cache(job, ctx, expected=ctx.result.expected_count)
+            elif (take_fn := getattr(self.deliverer, "take_confirmed_cache_items", None)) is not None:
+                items = take_fn(job.id)
+            await self._finalize_inline(job, ctx, items, carousel_cached=cached_ok)
         finally:
             if flight_key is not None and flight_event is not None:
                 if self._inflight.get(flight_key) is flight_event:
@@ -466,20 +477,17 @@ class JobRunner:
         if ctx.state is JobState.FAILED:
             ctx.error = BotError(next(iter(ctx.outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED))
 
-    async def _store_media_cache(self, job, ctx: RunContext, *, expected: int | None) -> None:
+    async def _store_media_cache(self, job, ctx: RunContext, *, expected: int | None) -> tuple[bool, list | None]:
+        take_fn = getattr(self.deliverer, "take_confirmed_cache_items", None)
+        items = take_fn(job.id) if take_fn is not None else None
         if (
             ctx.owner_only
             or self.settings.media_cache_ttl_seconds <= 0
             or not ctx.resolved_post_id
             or ctx.resolved_post_hint == "story"
+            or not items
         ):
-            return
-        take_fn = getattr(self.deliverer, "take_confirmed_cache_items", None)
-        if take_fn is None:
-            return
-        items = take_fn(job.id)
-        if not items:
-            return
+            return False, items
         details = ctx.result.post_details if ctx.result is not None else ctx.direct_post_details
         if details is None and job.platform in {Platform.TIKTOK, Platform.INSTAGRAM}:
             # Mark details as checked so cache hits in PostView.DETAIL never re-run discover().
@@ -496,6 +504,17 @@ class JobRunner:
             ),
             ttl_seconds=self.settings.media_cache_ttl_seconds,
         )
+        return True, items
+
+    async def _finalize_inline(self, job, ctx: RunContext, items: list | None, *, carousel_cached: bool) -> None:
+        finalize = getattr(self.deliverer, "finalize_inline", None)
+        targets = getattr(self.deliverer, "inline_targets", None)
+        if finalize is None or not isinstance(targets, dict) or job.id not in targets:
+            return
+        if ctx.state in {JobState.COMPLETED, JobState.PARTIAL, JobState.UNVERIFIED}:
+            if not await finalize(job, items, carousel_cached=carousel_cached):
+                ctx.state = JobState.FAILED
+                ctx.error = BotError(ErrorCode.UPLOAD_FAILED)
 
     @staticmethod
     def _raise_if_cancelled(handle: JobHandle) -> None:
@@ -615,6 +634,11 @@ class JobRunner:
             ctx.resolved_post_id = ctx.resolved_post_id or manifest.post_id
             if manifest.post_type is PostType.STORY:
                 ctx.resolved_post_hint = "story"
+            inline_targets = getattr(self.deliverer, "inline_targets", None)
+            target = inline_targets.get(job_id) if isinstance(inline_targets, dict) else None
+            if target is not None:
+                target.post_id = ctx.resolved_post_id
+                target.is_story = ctx.resolved_post_hint == "story"
             return manifest
 
         async def fetch_step(

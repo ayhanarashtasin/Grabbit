@@ -2590,3 +2590,263 @@ async def test_channel_post_auto_download_commands_and_admin_callbacks() -> None
     await eb(_boom, SimpleNamespace(message=None, channel_post=None, callback_query=err_cq), {"bot": bot})  # type: ignore[arg-type]
     assert len(bot.sent_messages) == sent_before
     assert err_cq.answered[-1][1] is True
+
+
+# ------------------------------------------------------------------ Inline mode
+async def test_inline_mode_auth_query_staging_cache_and_carousel(tmp_path: Path) -> None:
+    import uuid
+
+    from app.bot import inline
+
+    s_blank = Settings(_env_file=None, inline_cache_chat_id="")  # type: ignore[arg-type]
+    assert s_blank.inline_cache_chat_id is None
+    s_zero = Settings(
+        _env_file=None,
+        bot_token="123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567",
+        database_url="postgresql://grabbit:pw@127.0.0.1:5432/grabbit",
+        inline_cache_chat_id=0,
+    )
+    with pytest.raises(ConfigError, match="INLINE_CACHE_CHAT_ID"):
+        s_zero.validate_for_startup()
+
+    staging_id = -1009876543210
+    s = Settings(_env_file=None, inline_cache_chat_id=staging_id)
+    assert s.inline_cache_chat_id == staging_id
+
+    db = MemoryDatabase()
+    await db.set_user_banned(888, True)
+    mw_open = auth.AuthMiddleware([], admin_user_ids=[1], private_only=False, public_access=True, db=db)  # type: ignore[arg-type]
+    mw_dm = auth.AuthMiddleware([], admin_user_ids=[1], private_only=True, public_access=True, db=db)  # type: ignore[arg-type]
+
+    async def _ok(_ev: Any, data: dict[str, Any]) -> int:
+        return data["owner_id"]
+
+    iq_upd = SimpleNamespace(
+        message=None,
+        callback_query=None,
+        inline_query=SimpleNamespace(from_user=SimpleNamespace(id=42, is_bot=False, username="u")),
+    )
+    iq_banned = SimpleNamespace(
+        message=None,
+        callback_query=None,
+        inline_query=SimpleNamespace(from_user=SimpleNamespace(id=888, is_bot=False, username="b")),
+    )
+    cir_upd = SimpleNamespace(
+        message=None,
+        callback_query=None,
+        inline_query=None,
+        chosen_inline_result=SimpleNamespace(from_user=SimpleNamespace(id=42, is_bot=False, username="u")),
+    )
+    inl_cb_upd = SimpleNamespace(
+        message=None,
+        callback_query=SimpleNamespace(
+            message=None,
+            inline_message_id="inl_msg_1",
+            from_user=SimpleNamespace(id=42, is_bot=False, username="u"),
+        ),
+    )
+    assert await mw_open(_ok, iq_upd, {}) == 42
+    assert await mw_open(_ok, cir_upd, {}) == 42
+    assert await mw_open(_ok, inl_cb_upd, {}) == 42
+    assert await mw_open(_ok, iq_banned, {}) is None
+    assert await mw_dm(_ok, iq_upd, {}) is None
+
+    # Inline query: empty, noise, uncached (with staging chat), uncached (without staging chat).
+    class _DummyIQ:
+        def __init__(self, query: str) -> None:
+            self.query = query
+            self.calls: list[tuple[list[Any], dict[str, Any]]] = []
+
+        async def answer(self, results: list[Any], **kwargs: Any) -> bool:
+            self.calls.append((results, kwargs))
+            return True
+
+    bot = FakeBot()
+    ws = WorkspaceManager(tmp_path / "ws")
+    targets: dict[str, Any] = {}
+    notifier = TelegramNotifier(bot, db, inline_targets=targets)  # type: ignore[arg-type]
+    deliverer = TelegramDeliverer(bot, db, s, ws, inline_targets=targets)  # type: ignore[arg-type]
+    queue = JobQueue(db, max_queue_size=10, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    ctx = AppContext(
+        settings=s,
+        db=db,
+        queue=queue,
+        notifier=notifier,
+        rate_limiter=RateLimiter(per_minute=2, per_day=10),
+        workspaces=ws,
+        inline_targets=targets,
+    )  # type: ignore[arg-type]
+
+    iq_empty = _DummyIQ("")
+    await inline.on_inline_query(iq_empty, ctx, owner_id=42)  # type: ignore[arg-type]
+    assert iq_empty.calls[0][0] == [] and iq_empty.calls[0][1]["button"] is not None
+
+    iq_noise = _DummyIQ("not a link")
+    await inline.on_inline_query(iq_noise, ctx, owner_id=42)  # type: ignore[arg-type]
+    assert iq_noise.calls[0][0] == []
+
+    tt_url = "https://www.tiktok.com/@u/video/7123456789"
+    iq_new = _DummyIQ(tt_url)
+    await inline.on_inline_query(iq_new, ctx, owner_id=42)  # type: ignore[arg-type]
+    res_new = iq_new.calls[0][0][0]
+    assert res_new.id.startswith(inline.INLINE_GRAB_PREFIX)
+    assert res_new.reply_markup.inline_keyboard[0][0].callback_data == keyboards.INLINE_WAIT_DATA
+
+    ctx_nocfg = AppContext(
+        settings=Settings(_env_file=None, inline_cache_chat_id=None),
+        db=db,
+        queue=queue,
+        notifier=notifier,
+        workspaces=ws,
+    )  # type: ignore[arg-type]
+    iq_nocfg = _DummyIQ(tt_url)
+    await inline.on_inline_query(iq_nocfg, ctx_nocfg, owner_id=42)  # type: ignore[arg-type]
+    assert not iq_nocfg.calls[0][0][0].id.startswith(inline.INLINE_GRAB_PREFIX)
+
+    # Choosing placeholder enqueues a staging job with origin_message_id=0 and populates targets atomically.
+    cir_missing_id = SimpleNamespace(result_id=res_new.id, inline_message_id=None, query=tt_url)
+    await inline.on_chosen_inline_result(cir_missing_id, bot, ctx, owner_id=42)  # type: ignore[arg-type]
+    assert queue.waiting_count == 0
+
+    cir = SimpleNamespace(result_id=res_new.id, inline_message_id="inl_msg_42", query=tt_url)
+    await inline.on_chosen_inline_result(cir, bot, ctx, owner_id=42)  # type: ignore[arg-type]
+    handle = queue.active_for(42)
+    assert handle is not None
+    assert handle.job.chat_id == staging_id
+    assert handle.job.origin_message_id == 0
+    assert handle.job.id in targets
+
+    # End-to-end staging upload -> media_cache -> edit_message_media (no staging status messages, no reply_parameters).
+    ext = FakeVideoExtractor()
+    runner = JobRunner(settings=s, db=db, extractor=ext, deliverer=deliverer, notifier=notifier, workspaces=ws)  # type: ignore[arg-type]
+    await runner.run(handle)
+    assert bot.sent_messages == []
+    assert bot.sent_videos[0]["chat_id"] == staging_id
+    assert "reply_parameters" not in bot.sent_videos[0]
+    assert bot.sent_videos[0]["reply_markup"] is None
+    assert bot.edited_media[-1]["inline_message_id"] == "inl_msg_42"
+    assert bot.edited_media[-1]["media"].media.startswith("fid_vid_")
+    assert handle.job.id not in targets
+    assert bot.edited_messages == []
+
+    # Cached inline query returns video directly with zero staging needed.
+    iq_cached = _DummyIQ(tt_url)
+    await inline.on_inline_query(iq_cached, ctx, owner_id=42)  # type: ignore[arg-type]
+    cached_res = iq_cached.calls[0][0][0]
+    assert cached_res.type == "video"
+    assert cached_res.video_file_id.startswith("fid_vid_")
+
+    # Cached hit through JobRunner edits inline message directly without uploading to staging channel.
+    sent_before = len(bot.sent_videos)
+    j_hit = db.new_job_record(
+        job_id="a" * 32,
+        owner_id=42,
+        chat_id=staging_id,
+        origin_message_id=0,
+        original_url=tt_url,
+        platform=Platform.TIKTOK,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        request_key="inline:inl_hit",
+    )
+    v_tt = validate_url(tt_url)
+    targets[j_hit.id] = inline.InlineTarget(inline_message_id="inl_hit", post_id=v_tt.post_id)
+    assert await db.reserve_job(j_hit, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(
+        JobHandle(
+            job=j_hit,
+            request=ExtractionRequest(
+                job_id=uuid.UUID(j_hit.id),
+                owner_id=42,
+                chat_id=staging_id,
+                origin_message_id=0,
+                original_url=tt_url,
+                extraction_url=v_tt.extraction_url,
+                platform=v_tt.platform,
+                delivery_mode=DeliveryMode.MEDIA,
+            ),
+            validated=v_tt,
+        )
+    )
+    assert len(bot.sent_videos) == sent_before
+    assert bot.edited_media[-1]["inline_message_id"] == "inl_hit"
+
+    # Mixed carousel (photo -> video) inline query + Prev/Next navigation callback.
+    ig_post_id = "C1234567890"
+    ig_url = f"https://www.instagram.com/p/{ig_post_id}/"
+    await db.put_media_cache(
+        CachedPost(
+            platform=Platform.INSTAGRAM,
+            post_id=ig_post_id,
+            delivery_mode=DeliveryMode.MEDIA,
+            expected_count=2,
+            items=[
+                CachedMediaItem(position=0, kind=ItemKind.PHOTO, send_as="photo", file_id="fid_p0"),
+                CachedMediaItem(
+                    position=1, kind=ItemKind.VIDEO, send_as="video", file_id="fid_v1", width=720, height=1280
+                ),
+            ],
+        ),
+        ttl_seconds=3600,
+    )
+    iq_car = _DummyIQ(ig_url)
+    await inline.on_inline_query(iq_car, ctx, owner_id=42)  # type: ignore[arg-type]
+    car_res = iq_car.calls[0][0][0]
+    assert car_res.type == "photo"
+    next_cb = car_res.reply_markup.inline_keyboard[0][-1].callback_data
+    cq_nav = _DummyCallback(user_id=77, data=next_cb, message=None, cq_id="nav1")
+    cq_nav.inline_message_id = "inl_car_1"  # type: ignore[attr-defined]
+    await callbacks.on_inline_nav(cq_nav, bot, ctx)  # type: ignore[arg-type]
+    assert bot.edited_media[-1]["inline_message_id"] == "inl_car_1"
+    assert bot.edited_media[-1]["media"].type == "video"
+    assert bot.edited_media[-1]["media"].media == "fid_v1"
+    assert cq_nav.answered[-1] == (None, False)
+
+    # Malformed nav data returns expired toast.
+    cq_bad = _DummyCallback(user_id=77, data="inl:bad", message=None, cq_id="nav2")
+    cq_bad.inline_message_id = "inl_car_1"  # type: ignore[attr-defined]
+    await callbacks.on_inline_nav(cq_bad, bot, ctx)  # type: ignore[arg-type]
+    assert cq_bad.answered[-1][0] == messages.ACTION_EXPIRED
+
+    # Failed inline job edits placeholder text instead of leaving "Grabbing media..." forever.
+    class _FailExtractor(FakeVideoExtractor):
+        async def discover(self, request: Any, workspace: Path, deadline: Any) -> Any:
+            raise BotError(ErrorCode.NOT_FOUND_OR_EXPIRED)
+
+    fail_url = "https://www.tiktok.com/@u/video/9999999999"
+    v_fail = validate_url(fail_url)
+    j_fail = db.new_job_record(
+        job_id="b" * 32,
+        owner_id=42,
+        chat_id=staging_id,
+        origin_message_id=0,
+        original_url=fail_url,
+        platform=Platform.TIKTOK,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        request_key="inline:inl_fail",
+    )
+    targets[j_fail.id] = inline.InlineTarget(inline_message_id="inl_fail", post_id=v_fail.post_id)
+    assert await db.reserve_job(j_fail, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    fail_runner = JobRunner(
+        settings=s, db=db, extractor=_FailExtractor(), deliverer=deliverer, notifier=notifier, workspaces=ws  # type: ignore[arg-type]
+    )
+    await fail_runner.run(
+        JobHandle(
+            job=j_fail,
+            request=ExtractionRequest(
+                job_id=uuid.UUID(j_fail.id),
+                owner_id=42,
+                chat_id=staging_id,
+                origin_message_id=0,
+                original_url=fail_url,
+                extraction_url=v_fail.extraction_url,
+                platform=v_fail.platform,
+                delivery_mode=DeliveryMode.MEDIA,
+            ),
+            validated=v_fail,
+        )
+    )
+    assert bot.edited_messages[-1]["inline_message_id"] == "inl_fail"
+    assert "unavailable" in bot.edited_messages[-1]["text"].lower()
+    assert j_fail.id not in targets
