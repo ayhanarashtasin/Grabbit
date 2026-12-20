@@ -76,10 +76,12 @@ _CAROUSEL_OMISSION_CODES = frozenset(
 # The progressive MP4's sample description sits in its first kilobyte; 32 KiB leaves room for odd layouts.
 _PROGRESSIVE_HEAD_BYTES = 32 << 10
 _PROGRESSIVE_CODECS = {"avc1": "avc1", "avc3": "avc1", "hvc1": "hvc1", "hev1": "hvc1", "vp09": "vp09", "av01": "av01"}
-# 720p-class floor for preferring Instagram's ready-made native MP4 over a higher-res VP9/AV1 DASH track:
+# 720p-class floor for optional INSTAGRAM_PREFER_NATIVE_H264 speed mode:
 # 680 allows minor non-16:9 rounding (e.g. 1276x718); 1200 covers 720p-class ultrawide (e.g. 1280x534).
 _NATIVE_PROGRESSIVE_MIN_SHORT_EDGE = 680
 _NATIVE_PROGRESSIVE_MIN_LONG_EDGE = 1200
+# At equal resolution, allow ready-made H.264 within 80% of VP9 DASH bitrate (still higher than CRF 25 re-encode).
+_SAME_RES_PROGRESSIVE_MIN_RATIO = 0.80
 
 
 class _FastInstagramVideoFallback(Exception):
@@ -201,11 +203,12 @@ class InstagramAdapter:
         tracks that Media mode then has to re-encode to H.264 on CPU (slow, and a second lossy generation).
         The file's first bytes state its dimensions and codec.
 
-        When `ctx.instagram_prefer_native_h264` is enabled (Media mode default), a ready-made native MP4
-        that matches the top resolution or meets the 720p-class floor is preferred over higher-resolution
-        VP9/AV1 DASH tracks, avoiding CPU transcoding and enabling direct Telegram URL delivery while
-        retaining same/lower-resolution fallbacks. When disabled, resolution stays strictly first and a
-        progressive file is only described when no outranked DASH track carries more bits.
+        By default (`ctx.instagram_prefer_native_h264=False`), resolution stays strictly first: a
+        same-resolution native progressive MP4 wins over VP9 when its bitrate is at least 80% of the
+        outranked VP9 DASH track (avoiding a slower, lower-bitrate second-generation re-encode), while
+        higher-resolution VP9 DASH tracks still win on resolution. When `ctx.instagram_prefer_native_h264`
+        is enabled, any ready-made native MP4 meeting the 720p-class floor is preferred over higher-res
+        VP9/AV1 DASH tracks to skip CPU transcoding and enable direct Telegram URL delivery.
         """
         formats = list(item.formats)
         downloader = self.ctx.downloader
@@ -274,7 +277,8 @@ class InstagramAdapter:
             for f in formats
             if f.has_video and not f.has_audio and (f.width or 0) * (f.height or 0) <= prog_pixels
         ]
-        if outranked and max(outranked) > (tbr or 0.0):
+        min_ratio = _SAME_RES_PROGRESSIVE_MIN_RATIO if prog_pixels >= top_pixels > 0 else 1.0
+        if outranked and max(outranked) * min_ratio > (tbr or 0.0):
             return formats
         return [described if f is progressive else f for f in formats]
 

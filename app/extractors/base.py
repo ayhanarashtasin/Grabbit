@@ -82,7 +82,7 @@ class ExtractionContext:
     file_cap_bytes: int | None = None
     runner: ProcessRunner | None = None
     native_hevc: bool = False
-    instagram_prefer_native_h264: bool = True
+    instagram_prefer_native_h264: bool = False
     min_free_bytes: int = 0
     video_cap_bytes: int | None = None
     max_temp_bytes: int | None = None
