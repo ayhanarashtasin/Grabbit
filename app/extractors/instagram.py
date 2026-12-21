@@ -632,7 +632,11 @@ class InstagramAdapter:
             raise BotError(ErrorCode.EXTRACTOR_CHANGED, "story lookup did not return exactly one item")
         item = items[0]
         if item.source_item_id != story_id:
-            raise BotError(ErrorCode.NOT_FOUND_OR_EXPIRED, "requested story id is not in the returned reel")
+            raise BotError(
+                ErrorCode.NOT_FOUND_OR_EXPIRED,
+                "requested story id is not in the returned reel",
+                reason="story_expired",
+            )
         if any(restricted_marker(f) for f in dump.files) or dump.warnings.private_hint:
             raise BotError(ErrorCode.ACCESS_RESTRICTED, "story audience is not public", reason="restricted_audience")
 

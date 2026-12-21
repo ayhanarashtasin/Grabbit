@@ -12,66 +12,69 @@ from app.core.contracts import JobRecord, JobState, Platform
 from app.core.errors import BotError, ErrorCode
 from app.core.job_queue import MAX_BATCH_LINKS, BatchPosition
 
-FETCHING = "Fetching media..."
-FETCHING_AUDIO = "Extracting audio..."
-FETCHING_CAPTION = "Fetching the X caption image..."
-LINK_QUEUED = "Link queued. I'll send the result when it's ready."
+FETCHING = "🐇 Grabbing your media..."
+FETCHING_AUDIO = "🎧 Grabbing the audio..."
+FETCHING_CAPTION = "📝 Grabbing the caption..."
+LINK_QUEUED = "📋 Added to my queue."
 BURST_QUEUED = "You're sending links fast — I've queued them and will send the rest over the next few minutes."
-SENDING = "Sending..."
+SENDING = "📤 Bringing it back to you..."
 AUDIO_USAGE = "Send /audio followed by one TikTok, Instagram, or X video link."
 
 START_TEXT = (
-    "Send me a link to a TikTok, Instagram or X (Twitter) post and I will send the photos or videos "
-    "back here with the original link underneath.\n\n"
-    "Supported:\n"
-    "- TikTok videos and photo posts\n"
-    "- Instagram photos, Reels, carousels and individual public Stories\n"
-    "- X / Twitter posts with photos or videos\n\n"
-    "Examples:\n"
-    "https://www.tiktok.com/@user/video/123...\n"
-    "https://www.instagram.com/p/abc123/\n"
-    "https://x.com/user/status/123...\n\n"
-    f"Send one link or paste up to {MAX_BATCH_LINKS} links, one per line. Use /help for details and /settings "
-    "to choose how files are sent.\n\n"
-    "Please only download content you are allowed to save. Private or restricted posts are not "
-    "supported and are never bypassed."
+    "Ready when you are 🐇💨\n\n"
+    "Just send or forward me a link from Instagram, TikTok or X (Twitter), and I'll grab the media for you.\n\n"
+    f"Got a few things to save? Send me up to {MAX_BATCH_LINKS} links at once, one per line, "
+    "and I'll take care of the rest.\n\n"
+    "Quick Shortcuts:\n"
+    "/help See everything I can do\n"
+    "/settings Customise how I deliver your media\n"
+    "/language Choose your language\n\n"
+    "Let's get grabbing!"
 )
 
 HELP_TEXT = (
-    "How it works\n"
-    f"Send or forward links as separate messages, or paste up to {MAX_BATCH_LINKS} links in one message. "
-    "New links join the download queue, and I send each result as it finishes.\n\n"
-    "Links\n"
-    "- Send a link to a single post, Reel, video or photo post.\n"
-    "- Stories: send the link to ONE specific Story (instagram.com/stories/<user>/<id>). Stories "
-    "expire after 24 hours, and Highlights are not supported.\n"
-    "- Profiles, hashtags and other pages are not supported.\n\n"
-    "Quality\n"
-    "- Choose Original photo files in /settings for unmodified photos. Photo results can also show an "
-    "Original files button.\n"
-    "- Inline photos are the default. Telegram may compress or resize them.\n"
-    "- Playable media (default) prepares videos for inline playback. Original files keeps source video quality.\n"
-    "- I compress videos to a size limit only when you set /maxcap.\n"
-    "- X posts: tap Download Caption below the media to request a screenshot with the username and post text.\n\n"
-    "Commands\n"
-    "/audio <video link> - send only the audio as a playable MP3\n"
-    "/settings - choose video delivery, photo delivery, and the TikTok & Instagram view\n"
-    "/maxcap 5MB - cap each video at 5 MB; /maxcap shows the current limit; /maxcap off disables it\n"
-    "/enable ig, /enable tiktok, /enable x - show the Original files button for that platform\n"
-    "/disable ig, /disable tiktok, /disable x - hide the button for that platform\n"
-    "/cancel - stop the current link and clear any remaining links in its batch\n"
-    "/help - this message\n\n"
-    "Common messages\n"
-    "- 'private or restricted': I only fetch public posts.\n"
-    "- 'unavailable or may have expired': deleted posts and expired Stories cannot be fetched.\n"
-    "- 'platform is limiting requests': wait a while and try again."
+    "Need a hand? Here's everything you need to know about me 🐰\n\n"
+    "🔗 How it works\n"
+    f"Send or forward me a link, or paste up to {MAX_BATCH_LINKS} links in one message, one per line. "
+    "I'll work through them and send each result as soon as it's ready, along with its original link.\n\n"
+    "📦 What I can grab\n"
+    "• Instagram: Photos, Reels, carousels and individual public Stories.\n"
+    "• TikTok: Videos and photo posts.\n"
+    "• X (Twitter): Photos, videos and caption screenshots.\n\n"
+    "For Instagram Stories, send me a link to the specific Story. "
+    "I can't fetch expired Stories, Highlights, entire profiles or hashtags.\n\n"
+    "⚙️ Customize how your media is delivered\n"
+    "Head to /settings to customise how I deliver your media.\n"
+    "• Playable media: Watch videos and view photos directly in Telegram. Telegram may compress or resize photos.\n"
+    "• Original files: Receive unmodified photos and videos at their source quality.\n"
+    "• Audio only: Extract MP3 audio from videos.\n"
+    "• Size limit: Set a maximum video file size. Otherwise, I won't compress videos to meet a size limit.\n"
+    "For X posts, tap Download Caption to grab a screenshot of the original post text and username.\n\n"
+    "⌨️ Commands\n"
+    "/settings Customise media delivery and layout.\n"
+    "/audio Followed by a video link to grab its audio.\n"
+    "/maxcap View your current video size limit.\n"
+    "/maxcap 5MB Set a 5 MB limit per video.\n"
+    "/maxcap off Remove the size limit.\n"
+    "/enable ig Show the Original files button for Instagram.\n"
+    "/disable ig Hide the button.\n"
+    "You can also use tiktok or x instead of ig.\n"
+    "/language Choose from 30 languages.\n"
+    "/cancel Stop the current download and its remaining batch.\n"
+    "/help Find your way back here.\n\n"
+    "❓ Common issues and what it means\n"
+    "• Private or restricted: I can only fetch publicly accessible posts.\n"
+    "• Unavailable or expired: The post may have been deleted or the Story may have expired.\n"
+    "• Platform limiting requests: Give me a little time and try again later.\n"
+    "Please only download content you're permitted to save. I cannot bypass private or restricted posts.\n\n"
+    "Happy grabbing!"
 )
 
 UNSUPPORTED_MESSAGE_TYPE = "Please send a TikTok, Instagram, or X post link as text."
 ALREADY_RUNNING = "A download is already in progress. Send /cancel to stop it, or wait until it finishes."
-QUEUE_FULL = "The download queue is full. Please try again in a moment."
-BATCH_TOO_LARGE = f"Please send up to {MAX_BATCH_LINKS} links per message."
-NOTHING_TO_CANCEL = "There is no active download to cancel. (Media that was already sent stays in the chat.)"
+QUEUE_FULL = "🐾 I'm a little busy right now. Please try again shortly."
+BATCH_TOO_LARGE = f"📋 I can handle up to {MAX_BATCH_LINKS} links per message."
+NOTHING_TO_CANCEL = "✨ All caught up!"
 CANCELLED_QUEUED = "Cancelled. Nothing was downloaded."
 ACTION_EXPIRED = "This action has expired. Please send the link again."
 ACTION_NOT_ALLOWED = "This action isn't available."
@@ -79,7 +82,7 @@ ORIGINAL_BUTTON_USAGE = (
     "Choose a platform: /enable ig, /enable tiktok, or /enable x. Use /disable with the same platform to turn it off."
 )
 NOT_RETRYABLE = "This request can't be retried automatically. Please send the link again."
-INTERNAL_ERROR = "Something went wrong on my side. Please try again later."
+INTERNAL_ERROR = "⚠️ Something went wrong on my end. Please try again."
 RETRY_BUTTON = "Retry"
 ORIGINAL_BUTTON = "Original files"
 CAPTION_BUTTON = "Download Caption"
@@ -199,6 +202,7 @@ def original_link_line(url: str) -> str:
 # --------------------------------------------------------------------------------------
 _REASON_TEXT = {
     ("INVALID_URL", "multiple_urls"): "Please send one link at a time.",
+    ("INVALID_URL", "host_not_allowed"): "🐰 I can't grab from that platform just yet.",
     ("ACCESS_RESTRICTED", "http_unauthorized"): (
         "The platform denied the bot access to this media (HTTP 401). The post may still be visible in your browser."
     ),
@@ -212,10 +216,12 @@ _REASON_TEXT = {
     ("UNSUPPORTED_POST", "unresolved"): (
         "I couldn't resolve that short link to one specific post. Please send the direct link to the post."
     ),
+    ("UNSUPPORTED_POST", "no_media"): "🔍 I couldn't find any media in that post.",
     ("UNSUPPORTED_POST", "audio_requires_video"): "Send /audio with a link to a post containing a single video.",
-    ("UNSUPPORTED_POST", "no_audio_stream"): "This video does not have an audio track.",
+    ("UNSUPPORTED_POST", "no_audio_stream"): "🎧 I couldn't find any audio in that video.",
     ("MEDIA_INVALID", "audio_conversion_failed"): "I couldn't extract a complete MP3 from this video.",
     ("FILE_TOO_LARGE", "audio_too_large"): "The MP3 exceeds the Telegram upload limit.",
+    ("NOT_FOUND_OR_EXPIRED", "story_expired"): "⏳ Looks like that Story has expired.",
     ("NOT_FOUND_OR_EXPIRED", "caption_unavailable"): "I couldn't retrieve a caption image for this X post.",
     ("NOT_FOUND_OR_EXPIRED", "soundtrack_unavailable"): "No soundtrack is available for this post.",
     ("AUTH_REQUIRED", "story"): (
@@ -227,18 +233,18 @@ _REASON_TEXT = {
 }
 
 _CODE_TEXT = {
-    ErrorCode.INVALID_URL: "Please send a TikTok, Instagram, or X post link.",
-    ErrorCode.UNSUPPORTED_POST: "This link is not a supported individual post or Story.",
-    ErrorCode.NOT_FOUND_OR_EXPIRED: "This post or Story is unavailable or may have expired.",
-    ErrorCode.ACCESS_RESTRICTED: "This content is private or restricted. I can only retrieve permitted public media.",
+    ErrorCode.INVALID_URL: "🔗 Hmm, that link doesn't look quite right.",
+    ErrorCode.UNSUPPORTED_POST: "🔗 Send me a link to a specific post or video.",
+    ErrorCode.NOT_FOUND_OR_EXPIRED: "🔍 I couldn't find that post. It may have been removed.",
+    ErrorCode.ACCESS_RESTRICTED: "🔒 I can only grab publicly accessible posts.",
     ErrorCode.AUTH_REQUIRED: (
         "This public Story requires an authorized Instagram session. The bot owner needs to configure it."
     ),
-    ErrorCode.RATE_LIMITED: "The platform is limiting requests. Please try again later.",
-    ErrorCode.EXTRACTOR_CHANGED: "The platform could not be processed right now. Please try again later.",
+    ErrorCode.RATE_LIMITED: "⏳ The platform is slowing me down. Try again in a little while.",
+    ErrorCode.EXTRACTOR_CHANGED: "🐰 Oops, I couldn't grab that one. Give it another try.",
     ErrorCode.DOWNLOAD_TIMEOUT: "Fetching took too long and was stopped. Please try again later.",
     ErrorCode.LIMIT_EXCEEDED: "This post is larger than the configured limits (items or size). Nothing was sent.",
-    ErrorCode.FILE_TOO_LARGE: "The source file exceeds the configured Telegram upload limit. No quality was reduced.",
+    ErrorCode.FILE_TOO_LARGE: "📦 This one's a little too big for Telegram.",
     ErrorCode.VIDEO_CAP_EXCEEDED: "I couldn't fit this video under your /maxcap limit. Raise it or use /maxcap off.",
     ErrorCode.MEDIA_INVALID: "The downloaded file was not valid media, so I did not send it.",
     ErrorCode.UPLOAD_FAILED: "Telegram rejected the upload. Please try again later.",

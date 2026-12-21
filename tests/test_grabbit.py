@@ -117,14 +117,14 @@ def test_logging_redacts_postgres_dsn() -> None:
 # ------------------------------------------------------------------ 2. Message Design System & Keyboards
 def test_plain_text_message_design_system() -> None:
     assert MAX_BATCH_LINKS == 20
-    assert messages.FETCHING == "Fetching media..."
-    assert messages.FETCHING_AUDIO == "Extracting audio..."
-    assert messages.FETCHING_CAPTION == "Fetching the X caption image..."
-    assert messages.LINK_QUEUED == "Link queued. I'll send the result when it's ready."
-    assert messages.SENDING == "Sending..."
+    assert messages.FETCHING == "🐇 Grabbing your media..."
+    assert messages.FETCHING_AUDIO == "🎧 Grabbing the audio..."
+    assert messages.FETCHING_CAPTION == "📝 Grabbing the caption..."
+    assert messages.LINK_QUEUED == "📋 Added to my queue."
+    assert messages.SENDING == "📤 Bringing it back to you..."
     assert messages.CAPTION_BUTTON == "Download Caption"
     assert f"up to {MAX_BATCH_LINKS} links" in messages.START_TEXT
-    assert "/audio <video link>" in messages.HELP_TEXT
+    assert "/audio Followed by a video link" in messages.HELP_TEXT
     assert "Download Caption" in messages.HELP_TEXT
 
     # No HTML tags anywhere in plain-text messages or admin helpers.
@@ -158,7 +158,10 @@ def test_plain_text_message_design_system() -> None:
     # Error reason coverage from TiktokVideoGenerationBot.
     assert "HTTP 401" in messages.error_text(BotError(ErrorCode.ACCESS_RESTRICTED, reason="http_unauthorized"))
     assert "single video" in messages.error_text(BotError(ErrorCode.UNSUPPORTED_POST, reason="audio_requires_video"))
-    assert "audio track" in messages.error_text(BotError(ErrorCode.UNSUPPORTED_POST, reason="no_audio_stream"))
+    assert "any audio" in messages.error_text(BotError(ErrorCode.UNSUPPORTED_POST, reason="no_audio_stream"))
+    assert "platform" in messages.error_text(BotError(ErrorCode.INVALID_URL, reason="host_not_allowed"))
+    assert "any media" in messages.error_text(BotError(ErrorCode.UNSUPPORTED_POST, reason="no_media"))
+    assert "expired" in messages.error_text(BotError(ErrorCode.NOT_FOUND_OR_EXPIRED, reason="story_expired"))
     assert "MP3" in messages.error_text(BotError(ErrorCode.MEDIA_INVALID, reason="audio_conversion_failed"))
     assert "upload limit" in messages.error_text(BotError(ErrorCode.FILE_TOO_LARGE, reason="audio_too_large"))
     assert "caption image" in messages.error_text(
@@ -1179,7 +1182,7 @@ async def test_end_to_end_video_details_cache_audio_and_x_caption(tmp_path: Path
     done1 = await db.get_job(j1.id)
     assert done1 is not None and done1.state is JobState.COMPLETED
     assert extractor.calls == 1
-    assert bot.sent_messages[0]["text"] == "Fetching media..."
+    assert bot.sent_messages[0]["text"] == messages.FETCHING
     assert bot.sent_messages[0]["reply_parameters"].message_id == 100
     assert len(bot.deleted_messages) == 1
     v_sent = bot.sent_videos[0]
@@ -2848,5 +2851,5 @@ async def test_inline_mode_auth_query_staging_cache_and_carousel(tmp_path: Path)
         )
     )
     assert bot.edited_messages[-1]["inline_message_id"] == "inl_fail"
-    assert "unavailable" in bot.edited_messages[-1]["text"].lower()
+    assert "couldn't find that post" in bot.edited_messages[-1]["text"].lower()
     assert j_fail.id not in targets
