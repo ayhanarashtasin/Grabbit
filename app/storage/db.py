@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -31,6 +31,8 @@ from app.core.contracts import (
 from app.core.errors import ErrorCode, IllegalTransitionError
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+ACTIVITY_MIGRATION = "004_user_activity.sql"
+ACTIVITY_RETENTION = timedelta(days=90)
 DEFAULT_MEDIA_CACHE_MEM_LIMIT = 10_000
 TOUCH_DEBOUNCE_SECONDS = 60.0
 TOUCH_CACHE_LIMIT = 50_000
@@ -133,6 +135,22 @@ class BotStats:
     failed_24h: int
     cached_posts: int
     banned_users: int
+
+
+@dataclass(frozen=True)
+class ActivityTotals:
+    starts: int = 0
+    start_users: int = 0
+    links: int = 0
+    link_users: int = 0
+
+
+@dataclass(frozen=True)
+class ActivityReport:
+    totals: ActivityTotals
+    by_day: dict[date, ActivityTotals]
+    by_platform: dict[Platform, ActivityTotals]
+    tracking_since: datetime | None
 
 
 class Database:
@@ -331,6 +349,69 @@ class Database:
             cached_posts=int(cached or 0),
             banned_users=int(u["banned_users"]) if u else 0,
         )
+
+    async def record_activity(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        user_id: int,
+        occurred_at: datetime,
+        counts: Mapping[str, int],
+    ) -> None:
+        """Record one Telegram message atomically; repeated delivery does not inflate counts."""
+        async with self._require_pool().acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_activity (chat_id, message_id, user_id, occurred_at, event_type, quantity)
+                SELECT $1, $2, $3, $4, event_type, quantity
+                FROM unnest($5::text[], $6::int[]) AS events(event_type, quantity)
+                ON CONFLICT (chat_id, message_id, event_type) DO NOTHING
+                """,
+                chat_id,
+                message_id,
+                user_id,
+                occurred_at,
+                list(counts),
+                list(counts.values()),
+            )
+
+    async def get_activity(self, *, start: datetime, end: datetime) -> ActivityReport:
+        async with self._require_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                WITH events AS (
+                    SELECT (occurred_at AT TIME ZONE 'UTC')::date AS day,
+                           user_id, event_type, quantity
+                    FROM user_activity
+                    WHERE occurred_at >= $1 AND occurred_at < $2
+                )
+                SELECT day, event_type,
+                       COUNT(*) FILTER (WHERE event_type = 'start') AS starts,
+                       COUNT(DISTINCT user_id) FILTER (WHERE event_type = 'start') AS start_users,
+                       COALESCE(SUM(quantity) FILTER (WHERE event_type <> 'start'), 0) AS links,
+                       COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'start') AS link_users
+                FROM events
+                GROUP BY GROUPING SETS ((), (day), (event_type))
+                """,
+                start,
+                end,
+            )
+            tracking_since = await conn.fetchval(
+                "SELECT applied_at FROM schema_migrations WHERE name = $1", ACTIVITY_MIGRATION
+            )
+        totals = ActivityTotals()
+        by_day: dict[date, ActivityTotals] = {}
+        by_platform: dict[Platform, ActivityTotals] = {}
+        for row in rows:
+            counts = ActivityTotals(row["starts"], row["start_users"], row["links"], row["link_users"])
+            if row["day"] is not None:
+                by_day[row["day"]] = counts
+            elif row["event_type"] is None:
+                totals = counts
+            elif row["event_type"] != "start":
+                by_platform[Platform(row["event_type"])] = counts
+        return ActivityReport(totals, by_day, by_platform, tracking_since)
 
     # ------------------------------------------------------------------ jobs
     @staticmethod
@@ -678,6 +759,7 @@ class Database:
             )
             await conn.execute("DELETE FROM media_cache WHERE expires_at <= $1", now)
             await conn.execute("DELETE FROM post_screenshots WHERE expires_at <= $1", now)
+            await conn.execute("DELETE FROM user_activity WHERE occurred_at < $1", now - ACTIVITY_RETENTION)
         expired_keys = [k for k, (_entry, exp) in self._media_mem.items() if exp <= now]
         for k in expired_keys:
             self._media_mem.pop(k, None)

@@ -7,11 +7,16 @@ blocked by a slow platform.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+from collections import Counter
+from collections.abc import Awaitable, Callable
 from decimal import Decimal
+from typing import Any
 
 from aiogram import F, Router
+from aiogram.dispatcher.flags import get_flag
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import Message
 
@@ -38,6 +43,42 @@ def _message_urls(message: Message) -> list[str]:
     text = message.text or message.caption or ""
     entities = message.entities or message.caption_entities or []
     return find_urls(text, text_links=((e.offset, e.url) for e in entities if e.type == "text_link" and e.url))
+
+
+async def _track_activity(
+    handler: Callable[[Message, dict[str, Any]], Awaitable[Any]],
+    message: Message,
+    data: dict[str, Any],
+) -> Any:
+    activity = get_flag(data, "activity")
+    if activity is None or message.sender_chat is not None or message.message_id <= 0:
+        return await handler(message, data)
+
+    ctx: AppContext = data["ctx"]
+    counts: Counter[str] = Counter()
+    if activity == "start":
+        counts["start"] = 1
+    else:
+        urls = _message_urls(message)
+        if activity != "audio" or len(urls) == 1:
+            for url in urls:
+                try:
+                    counts[validate_url(url, extra_hosts=ctx.extra_hosts).platform.value] += 1
+                except BotError:
+                    continue
+    if counts:
+        try:
+            async with asyncio.timeout(1.0):
+                await ctx.db.record_activity(
+                    chat_id=message.chat.id,
+                    message_id=message.message_id,
+                    user_id=data["owner_id"],
+                    occurred_at=message.date,
+                    counts=counts,
+                )
+        except Exception as exc:
+            log_event(log, logging.WARNING, "activity tracking failed", error_type=type(exc).__name__)
+    return await handler(message, data)
 
 
 async def cmd_start(message: Message, lang: str | None = None) -> None:
@@ -352,18 +393,19 @@ async def on_other(message: Message, lang: str | None = None) -> None:
 def create_router() -> Router:
     """A fresh router per dispatcher (an aiogram Router can only be attached once)."""
     r = Router(name="user-messages")
-    r.message.register(cmd_start, CommandStart())
+    r.message.middleware(_track_activity)
+    r.message.register(cmd_start, CommandStart(), flags={"activity": "start"})
     r.message.register(cmd_language, Command("language", "lang", ignore_case=True))
     r.message.register(cmd_help, Command("help"))
     r.message.register(cmd_settings, Command("settings"))
-    r.message.register(cmd_audio, Command("audio", ignore_case=True))
+    r.message.register(cmd_audio, Command("audio", ignore_case=True), flags={"activity": "audio"})
     r.message.register(cmd_maxcap, Command("maxcap", ignore_case=True))
     r.message.register(cmd_original_button, Command("enable", "disable", ignore_case=True))
     r.message.register(cmd_cancel, Command("cancel"))
     r.message.register(cmd_stats, Command("stats"))
     r.message.register(cmd_ban, Command("ban", "unban", ignore_case=True))
     r.message.register(cmd_original, F.text.regexp(r"^/orig(?:_|@|$)"))
-    r.message.register(on_text, F.text | F.caption)
+    r.message.register(on_text, F.text | F.caption, flags={"activity": "links"})
     r.message.register(on_other)  # catch-all: must stay last
 
     # Channel posts: silent on normal posts & non-supported links, auto-download supported links,

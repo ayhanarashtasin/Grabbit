@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Activity · Grabbit</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      background: #10131c;
+      color: #edf1f8;
+      --surface: #191e2b;
+      --border: #30384a;
+      --muted: #b1bbce;
+      --starts: #c4a9fa;
+      --links: #71e2b4;
+    }
+    * { box-sizing: border-box; }
+    body { width: min(100% - 2rem, 66rem); margin: 0 auto; }
+    header, .heading, .chart-heading, .axis {
+      display: flex; justify-content: space-between; align-items: center; gap: .75rem; flex-wrap: wrap;
+    }
+    header { padding: 1.3rem 0; border-bottom: 1px solid var(--border); }
+    header strong { font-size: 1.25rem; }
+    header span, .period, footer, .metric span, .legend, th, .axis, .empty { color: var(--muted); }
+    main { margin-top: 2rem; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.7rem); letter-spacing: -.035em; }
+    h2 { font-size: 1.1rem; }
+    .period { font-size: .9rem; margin-top: .3rem; }
+    nav { display: flex; flex-wrap: wrap; gap: .25rem; }
+    nav a {
+      color: var(--muted); padding: .45rem .7rem; border-radius: .45rem;
+      text-decoration: none; font-size: .9rem;
+    }
+    nav a:hover, nav a:focus-visible { background: var(--surface); color: white; }
+    nav a[aria-current] { background: #293551; color: #edf1f8; }
+    .metrics {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem;
+      margin: 1.25rem 0 .75rem;
+    }
+    .metric, section { background: var(--surface); border: 1px solid var(--border); border-radius: .8rem; }
+    .metric { display: grid; gap: .45rem; padding: 1rem; margin: 0; }
+    .metric strong { font-size: clamp(1.2rem, 4vw, 2rem); font-variant-numeric: tabular-nums; }
+    .metric span { font-size: .9rem; }
+    .breakdown { display: grid; grid-template-columns: 3fr 2fr; gap: .75rem; }
+    section { padding: 1rem; min-width: 0; }
+    .legend { display: flex; gap: .85rem; font-size: .8rem; }
+    .legend span::before {
+      content: ""; display: inline-block; width: .58rem; height: .58rem;
+      border-radius: .15rem; margin-right: .3rem;
+    }
+    .legend .start-key::before { background: var(--starts); }
+    .legend .link-key::before { background: var(--links); }
+    .starts { fill: var(--starts); }
+    .links { fill: var(--links); }
+    .bars {
+      display: flex; justify-content: space-around; gap: 2px; height: 9rem;
+      margin: 1rem 0 .3rem; padding: 0; list-style: none; border-bottom: 1px solid var(--border);
+      background: repeating-linear-gradient(to top, transparent 0 calc(25% - 1px), var(--border) calc(25% - 1px) 25%);
+    }
+    .bars li { flex: 1; min-width: 0; max-width: 3rem; }
+    .bars svg { display: block; width: 100%; height: 100%; }
+    .axis, footer { font-size: .8rem; }
+    .empty { display: grid; place-items: center; min-height: 10rem; text-align: center; font-size: .9rem; }
+    table { margin-top: .75rem; border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+    td, th { padding: .55rem .15rem; text-align: right; border-bottom: 1px solid var(--border); }
+    thead th { font-size: .8rem; font-weight: 500; }
+    th:first-child { text-align: left; }
+    tbody th { color: inherit; font-weight: 600; }
+    tbody tr:last-child > * { border-bottom: 0; }
+    footer { margin: 1rem 0 2rem; line-height: 1.55; }
+    @media (max-width: 43rem) {
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .breakdown { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header><strong>Grabbit</strong><span>Admin dashboard</span></header>
+  <main>
+    <div class="heading">
+      <div>
+        <h1>Bot activity</h1>
+        <p class="period">$date_range · UTC</p>
+      </div>
+      <nav aria-label="Date range">$filters</nav>
+    </div>
+    <div class="metrics">
+      <p class="metric"><span>Unique /start users</span><strong>$start_users</strong></p>
+      <p class="metric"><span>Total /start commands</span><strong>$starts</strong></p>
+      <p class="metric"><span>Unique link senders</span><strong>$link_users</strong></p>
+      <p class="metric"><span>Supported links sent</span><strong>$links</strong></p>
+    </div>
+    <div class="breakdown">
+      <section aria-labelledby="daily-trend">
+        <div class="chart-heading">
+          <h2 id="daily-trend">Daily activity</h2>
+          <p class="legend"><span class="start-key">/start</span><span class="link-key">Links</span></p>
+        </div>
+        $trend
+      </section>
+      <section aria-labelledby="platforms">
+        <h2 id="platforms">Links by platform</h2>
+        <table>
+          <thead><tr><th scope="col">Platform</th><th scope="col">Unique users</th><th scope="col">Links</th></tr></thead>
+          <tbody>$platforms</tbody>
+        </table>
+      </section>
+    </div>
+  </main>
+  <footer>
+    <p>$tracking Activity is retained for 90 days.</p>
+    <p>Link counts reflect submissions, including those that don’t result in a download. Dates use UTC.</p>
+  </footer>
+</body>
+</html>

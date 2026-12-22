@@ -1346,7 +1346,7 @@ async def test_postgres_migrations_and_sql_contracts() -> None:
     db = Database("postgresql://grabbit:pw@127.0.0.1/grabbit", clock=lambda: now, monotonic=lambda: mono[0], pool=pool)
 
     applied = await db.migrate()
-    assert applied == ["001_initial.sql", "002_tiktok_bot_parity.sql", "003_user_language.sql"]
+    assert applied == ["001_initial.sql", "002_tiktok_bot_parity.sql", "003_user_language.sql", "004_user_activity.sql"]
     assert await db.is_user_banned(999) is True
     assert await db.check_writable() is True
 
