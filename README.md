@@ -37,16 +37,16 @@ High-throughput, PostgreSQL-backed Telegram media downloader bot for **TikTok, I
 
 ## Web activity dashboard
 
-The private dashboard shows unique users and total `/start` commands, unique link senders and total supported links,
+The dashboard shows unique users and total `/start` commands, unique link senders and total supported links,
 an X/Instagram/TikTok breakdown, and a daily chart for today, the last 7 days, or the last 30 days (UTC).
 
 1. Start the updated bot so it applies the database migration and begins recording activity.
-2. Set `DASHBOARD_PASSWORD` to a strong password of at least 16 characters in the bot's `.env`.
-3. From the same project directory, run `uv run python -m app.dashboard`.
-4. Open `http://127.0.0.1:8091` and sign in as `admin` with that password. Set `DASHBOARD_PORT` to use a different port.
+2. From the same project directory, run `uv run python -m app.dashboard`.
+3. Open `http://127.0.0.1:8091`. Set `DASHBOARD_PORT` to use a different port.
 
 If the bot is on a VPS, run `ssh -N -L 8091:127.0.0.1:8091 user@your-vps` from your computer, then open the same local
 URL. The dashboard listens only on the machine running it and reads from the bot's PostgreSQL database.
+There is no sign-in; if you publish the dashboard through a tunnel, anyone with the URL can view the counts.
 
 Activity starts with the migration; older jobs and `/start` commands are not backfilled. The dashboard counts actual
 user messages the bot receives in enabled chats (including captions and `/audio <link>`), even when a supported link

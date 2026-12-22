@@ -1,4 +1,4 @@
-"""Regression checks for activity routing and private dashboard access."""
+"""Regression checks for activity routing and dashboard access."""
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -6,14 +6,12 @@ from unittest.mock import AsyncMock
 import pytest
 from aiogram import Bot
 from aiogram.types import Chat, Message, Update, User
-from aiohttp import encode_basic_auth
 from aiohttp.test_utils import TestClient, TestServer
 
 from app.bot.context import AppContext
 from app.bot.notifier import TelegramNotifier
 from app.config import Settings
 from app.core.contracts import Platform
-from app.core.errors import ConfigError
 from app.core.job_queue import JobQueue
 from app.core.rate_limit import RateLimiter
 from app.dashboard import create_app
@@ -77,7 +75,7 @@ async def test_activity_records_authorized_messages_before_download(monkeypatch:
     assert send.await_args.args[0].chat_id == 42  # /start still replied after the write failed.
 
 
-async def test_dashboard_requires_password_and_filters_by_utc_day() -> None:
+async def test_dashboard_is_open_and_filters_by_utc_day() -> None:
     db = AsyncMock(spec=Database)
     db.get_activity.return_value = ActivityReport(
         ActivityTotals(starts=5, start_users=3, links=11, link_users=4),
@@ -85,25 +83,14 @@ async def test_dashboard_requires_password_and_filters_by_utc_day() -> None:
         {Platform.X: ActivityTotals(links=8, link_users=3)},
         None,
     )
-    with pytest.raises(ConfigError, match="DASHBOARD_PASSWORD"):
-        create_app(db, password="")
-
-    password = "test-dashboard-password"
-    async with TestClient(TestServer(create_app(db, password=password))) as client:
-        response = await client.get("/?days=30")
-        assert response.status == 401
-        assert response.headers["WWW-Authenticate"].startswith("Basic ")
-        denied = await client.get("/", headers={"Authorization": encode_basic_auth("other", password)})
-        assert denied.status == 401
-        db.get_activity.assert_not_awaited()
-
-        headers = {"Authorization": encode_basic_auth("admin", password)}
-        invalid = await client.get("/?days=0", headers=headers)
+    async with TestClient(TestServer(create_app(db))) as client:
+        invalid = await client.get("/?days=0")
         assert invalid.status == 400
         db.get_activity.assert_not_awaited()
 
-        response = await client.get("/?days=30", headers=headers)
+        response = await client.get("/?days=30")
         assert response.status == 200
+        assert "WWW-Authenticate" not in response.headers
         assert response.headers["Cache-Control"] == "no-store"
         html = await response.text()
         assert '<a href="?days=30" aria-current="page">Last 30 days</a>' in html

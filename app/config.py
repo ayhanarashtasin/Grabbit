@@ -88,8 +88,7 @@ class Settings(BaseSettings):
     db_pool_min_size: Annotated[int, Field(ge=1, le=50)] = 2
     db_pool_max_size: Annotated[int, Field(ge=2, le=200)] = 20
 
-    # --- private analytics dashboard ------------------------------------------------
-    dashboard_password: SecretStr = SecretStr("")
+    # --- analytics dashboard --------------------------------------------------------
     dashboard_port: Annotated[int, Field(ge=1, le=65535)] = 8091
 
     # --- Telegram API profile --------------------------------------------------------

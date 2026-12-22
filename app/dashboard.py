@@ -1,14 +1,12 @@
-"""Private, read-only web dashboard for Grabbit activity."""
+"""Read-only web dashboard for aggregate Grabbit activity."""
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from secrets import compare_digest
 from string import Template
 
 import asyncpg
@@ -85,10 +83,7 @@ def _render(template: Template, report: ActivityReport, *, first_day: date, wind
     )
 
 
-def create_app(db: Database, *, password: str) -> web.Application:
-    if len(password.strip()) < 16:
-        raise ConfigError("Set DASHBOARD_PASSWORD to a strong password of at least 16 characters.")
-    credentials = base64.b64encode(f"admin:{password}".encode()).decode("ascii")
+def create_app(db: Database) -> web.Application:
     template = Template(Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8"))
     app = web.Application()
 
@@ -100,11 +95,6 @@ def create_app(db: Database, *, password: str) -> web.Application:
             await db.close()
 
     async def activity(request: web.Request) -> web.Response:
-        scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() != "basic" or not supplied.isascii() or not compare_digest(supplied, credentials):
-            raise web.HTTPUnauthorized(
-                headers={**HEADERS, "WWW-Authenticate": 'Basic realm="Grabbit dashboard", charset="UTF-8"'}
-            )
         window = request.query.get("days", "7")
         if window not in WINDOWS:
             raise web.HTTPBadRequest(text="Use days=1, 7, or 30.", headers=HEADERS)
@@ -137,7 +127,7 @@ def main() -> None:
     setup_logging(settings.log_level)
     try:
         db = Database(settings.resolved_database_url(), min_size=1, max_size=4)
-        app = create_app(db, password=settings.dashboard_password.get_secret_value())
+        app = create_app(db)
         web.run_app(app, host="127.0.0.1", port=settings.dashboard_port, access_log=None)
     except ConfigError as exc:
         raise SystemExit(str(exc)) from None
