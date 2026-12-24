@@ -16,6 +16,7 @@ def build_adapters(
     *,
     reel_gallerydl: GalleryDlRunner | None = None,
     reel_owner_ids: frozenset[int] = frozenset(),
+    public_session_gallerydl: GalleryDlRunner | None = None,
     cache_capacity: int = 128,
 ) -> dict[Platform, PlatformAdapter]:
     return {
@@ -25,6 +26,7 @@ def build_adapters(
             DiscoveryCache(capacity=cache_capacity),
             reel_gallerydl=reel_gallerydl,
             reel_owner_ids=reel_owner_ids,
+            public_session_gallerydl=public_session_gallerydl,
         ),
         Platform.X: TwitterAdapter(ctx, DiscoveryCache(capacity=cache_capacity)),
     }

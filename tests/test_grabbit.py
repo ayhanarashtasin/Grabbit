@@ -3924,3 +3924,193 @@ async def test_instagram_restricted_reel_reports_public_only_access_restricted(t
     assert reel_err.value.code is ErrorCode.ACCESS_RESTRICTED and reel_err.value.reason == "login_wall"
     assert messages.error_text(reel_err.value) == "🔒 I can only grab publicly accessible posts."
     assert messages.error_text(reel_err.value, lang="es") == i18n.t("es", "err_access_restricted")
+
+
+async def test_instagram_public_session_fallback_for_age_gated_reels_and_posts(tmp_path: Path) -> None:
+    import uuid
+
+    from app.core.contracts import Access, ExtractionRequest, PostType
+    from app.core.deadline import Deadline
+    from app.extractors.base import ExtractionContext
+    from app.extractors.classify import GdWarnings
+    from app.extractors.gallerydl_runner import GdDownload, GdDump
+    from app.extractors.instagram import InstagramAdapter
+
+    cookie_file = tmp_path / "ig_18plus.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    # 1. Config property resolves only when instagram_session_for_public_posts=True.
+    s_off = Settings(_env_file=None, instagram_cookies_file=cookie_file)
+    assert s_off.instagram_public_session_cookies_file is None
+    s_on = Settings(_env_file=None, instagram_cookies_file=cookie_file, instagram_session_for_public_posts=True)
+    assert s_on.instagram_public_session_cookies_file == cookie_file
+    reel_cookie = tmp_path / "ig_reel.txt"
+    reel_cookie.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    s_pref = Settings(
+        _env_file=None,
+        instagram_cookies_file=cookie_file,
+        instagram_reel_cookies_file=reel_cookie,
+        instagram_session_for_public_posts=True,
+    )
+    assert s_pref.instagram_public_session_cookies_file == reel_cookie
+
+    class _LoginWallFastApi:
+        def __init__(self, reason: str = "login_wall") -> None:
+            self.reason = reason
+
+        async def discover_instagram(self, _code: str, _deadline: Deadline) -> Any:
+            raise BotError(ErrorCode.ACCESS_RESTRICTED, "gated", reason=self.reason)
+
+    class _FakeSessionGalleryDl:
+        def __init__(self, *, is_private: bool = False, auth_fail: bool = False) -> None:
+            self.is_private = is_private
+            self.auth_fail = auth_fail
+            self.discover_urls: list[str] = []
+            self.download_urls: list[str] = []
+
+        async def discover(self, url: str, _ws: Path, _dl: Deadline, **kwargs: Any) -> GdDump:
+            assert kwargs.get("use_cookies") is True
+            self.discover_urls.append(url)
+            if self.auth_fail:
+                raise BotError(ErrorCode.AUTH_REQUIRED, "cookie expired")
+            if url.endswith("/info/"):
+                return GdDump(
+                    directories=[{"username": "creator18", "pk": "999111", "is_private": self.is_private}],
+                    files=[],
+                    errors=[],
+                    warnings=GdWarnings(False, False),
+                    returncode=0,
+                )
+            if "/reel/" in url:
+                return GdDump(
+                    directories=[
+                        {
+                            "post_shortcode": "DWzOnxej3XE",
+                            "username": "creator18",
+                            "owner_id": "999111",
+                            "count": 1,
+                        }
+                    ],
+                    files=[
+                        {
+                            "num": 1,
+                            "shortcode": "DWzOnxej3XE",
+                            "media_id": "m1",
+                            "video_url": "https://video.cdninstagram.com/reel.mp4",
+                            "extension": "mp4",
+                            "_url": "https://video.cdninstagram.com/reel.mp4",
+                            "_scheme": "",
+                        }
+                    ],
+                    errors=[],
+                    warnings=GdWarnings(False, False),
+                    returncode=0,
+                )
+            return GdDump(
+                directories=[
+                    {
+                        "post_shortcode": "DXcF_GHAf7c",
+                        "username": "creator18",
+                        "owner_id": "999111",
+                        "count": 2,
+                    }
+                ],
+                files=[
+                    {
+                        "num": 1,
+                        "post_shortcode": "DXcF_GHAf7c",
+                        "media_id": "p1",
+                        "extension": "jpg",
+                        "_url": "https://scontent.cdninstagram.com/p1.jpg",
+                        "_scheme": "",
+                    },
+                    {
+                        "num": 2,
+                        "post_shortcode": "DXcF_GHAf7c",
+                        "media_id": "p2",
+                        "extension": "jpg",
+                        "_url": "https://scontent.cdninstagram.com/p2.jpg",
+                        "_scheme": "",
+                    },
+                ],
+                errors=[],
+                warnings=GdWarnings(False, False),
+                returncode=0,
+            )
+
+        async def download(self, url: str, workspace: Path, _dl: Deadline, **kwargs: Any) -> GdDownload:
+            assert kwargs.get("use_cookies") is True
+            self.download_urls.append(url)
+            p1 = workspace / "001.jpg"
+            p2 = workspace / "002.jpg"
+            p1.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 32)
+            p2.write_bytes(b"\xff\xd8\xff\xe0" + b"1" * 32)
+            return GdDownload(files={1: p1, 2: p2}, returncode=0, warnings=GdWarnings(False, False))
+
+    # 2. Age-gated public /reel/ and /p/ carousel both resolve to PERMITTED_PUBLIC for any user (even group chat).
+    sess = _FakeSessionGalleryDl(is_private=False)
+    adapter = InstagramAdapter(
+        ExtractionContext(ytdlp=None, gallerydl=None, fast_api=_LoginWallFastApi()),  # type: ignore[arg-type]
+        public_session_gallerydl=sess,  # type: ignore[arg-type]
+    )
+    req_reel = ExtractionRequest(
+        job_id=uuid.uuid4(),
+        owner_id=777,
+        chat_id=-100999,
+        origin_message_id=1,
+        original_url="https://www.instagram.com/reel/DWzOnxej3XE/",
+        extraction_url="https://www.instagram.com/reel/DWzOnxej3XE/",
+        platform=Platform.INSTAGRAM,
+        delivery_mode=DeliveryMode.MEDIA,
+        post_hint="reel",
+    )
+    m_reel = await adapter.discover(req_reel, tmp_path, Deadline(10))
+    assert m_reel.access is Access.PERMITTED_PUBLIC
+    assert m_reel.post_type is PostType.VIDEO and m_reel.post_id == "DWzOnxej3XE"
+
+    req_post = ExtractionRequest(
+        job_id=uuid.uuid4(),
+        owner_id=888,
+        chat_id=-100999,
+        origin_message_id=2,
+        original_url="https://www.instagram.com/p/DXcF_GHAf7c/",
+        extraction_url="https://www.instagram.com/p/DXcF_GHAf7c/",
+        platform=Platform.INSTAGRAM,
+        delivery_mode=DeliveryMode.MEDIA,
+        post_hint="post",
+    )
+    m_post = await adapter.discover(req_post, tmp_path, Deadline(10))
+    assert m_post.access is Access.PERMITTED_PUBLIC
+    assert m_post.post_type is PostType.CAROUSEL and m_post.expected_count == 2
+    out_post = await adapter.fetch(req_post, m_post, tmp_path, Deadline(10))
+    assert len(out_post.items) == 2 and sess.download_urls == ["https://www.instagram.com/p/DXcF_GHAf7c/"]
+
+    # 3. Private account (is_private=True) is strictly rejected even with public_session_gallerydl configured.
+    priv_adapter = InstagramAdapter(
+        ExtractionContext(ytdlp=None, gallerydl=None, fast_api=_LoginWallFastApi()),  # type: ignore[arg-type]
+        public_session_gallerydl=_FakeSessionGalleryDl(is_private=True),  # type: ignore[arg-type]
+    )
+    with pytest.raises(BotError) as priv_err:
+        await priv_adapter.discover(req_post, tmp_path, Deadline(10))
+    assert priv_err.value.code is ErrorCode.ACCESS_RESTRICTED
+
+    # 4. Already-proven private post (reason="not_public") never touches the session runner.
+    untouched = _FakeSessionGalleryDl(is_private=False)
+    np_adapter = InstagramAdapter(
+        ExtractionContext(ytdlp=None, gallerydl=None, fast_api=_LoginWallFastApi(reason="not_public")),  # type: ignore[arg-type]
+        public_session_gallerydl=untouched,  # type: ignore[arg-type]
+    )
+    with pytest.raises(BotError) as np_err:
+        await np_adapter.discover(req_post, tmp_path, Deadline(10))
+    assert np_err.value.code is ErrorCode.ACCESS_RESTRICTED
+    assert untouched.discover_urls == []
+
+    # 5. Expired session cookie falls back to clean ACCESS_RESTRICTED (never a Story auth error).
+    exp_adapter = InstagramAdapter(
+        ExtractionContext(ytdlp=None, gallerydl=None, fast_api=_LoginWallFastApi()),  # type: ignore[arg-type]
+        public_session_gallerydl=_FakeSessionGalleryDl(auth_fail=True),  # type: ignore[arg-type]
+    )
+    with pytest.raises(BotError) as exp_err:
+        await exp_adapter.discover(req_reel, tmp_path, Deadline(10))
+    assert exp_err.value.code is ErrorCode.ACCESS_RESTRICTED
+    assert messages.error_text(exp_err.value) == "🔒 I can only grab publicly accessible posts."

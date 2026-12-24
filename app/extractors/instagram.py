@@ -19,6 +19,7 @@ Policy that matters:
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -59,10 +60,12 @@ from app.extractors.direct_download import DirectDownloadUnavailable, DirectTarg
 from app.extractors.fast_api import INSTAGRAM_REFERER, FastInstagramItem
 from app.extractors.gallerydl_runner import GalleryDlRunner
 from app.extractors.ytdlp_runner import YtFormatSource
+from app.logging_setup import log_event
 from app.media.probe import mp4_video_track
 from app.media.quality import _codec_family, is_native_video, native_video_codecs, select_format
 from app.services.cleanup import WorkspaceManager
 
+log = logging.getLogger(__name__)
 _POST_CODE = re.compile(r"/(?:p|reel|reels|tv)/(?P<code>[A-Za-z0-9_\-]+)/?$")
 _STORY = re.compile(r"/stories/(?P<user>[A-Za-z0-9._]+)/(?P<id>\d+)/?$")
 _USERNAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._]{0,29}")
@@ -112,6 +115,17 @@ def restricted_marker(meta: Any) -> bool:
     return audience not in _PUBLIC_AUDIENCES or bool(meta.get("subscription"))
 
 
+def _can_retry_with_session(err: BotError) -> bool:
+    """Retry only on logged-out login/age gates, never on already-proven private or restricted audiences."""
+    if err.code is ErrorCode.AUTH_REQUIRED:
+        return True
+    return err.code is ErrorCode.ACCESS_RESTRICTED and err.reason not in {
+        "not_public",
+        "private_account",
+        "restricted_audience",
+    }
+
+
 class InstagramAdapter:
     platform = Platform.INSTAGRAM
 
@@ -122,11 +136,13 @@ class InstagramAdapter:
         *,
         reel_gallerydl: GalleryDlRunner | None = None,
         reel_owner_ids: frozenset[int] = frozenset(),
+        public_session_gallerydl: GalleryDlRunner | None = None,
     ) -> None:
         self.ctx = ctx
         self.cache = cache or DiscoveryCache()
         self._reel_gallerydl = reel_gallerydl
         self._reel_owner_ids = reel_owner_ids
+        self._public_session_gallerydl = public_session_gallerydl
 
     # ------------------------------------------------------------------ discover
     async def discover(self, request: ExtractionRequest, workspace: Path, deadline: Deadline) -> PostManifest:
@@ -138,36 +154,62 @@ class InstagramAdapter:
             if not m:
                 raise BotError(ErrorCode.UNSUPPORTED_POST, "not an instagram post url")
             code = m.group("code")
-            if hint == "reel":
-                try:
+            expect_video = hint == "reel"
+            try:
+                if expect_video:
                     found = await self._discover_anonymous_reel(request, code, workspace, deadline)
-                except BotError as err:
-                    gallerydl = self._owner_reel_runner(request)
-                    if gallerydl is None and err.code is ErrorCode.AUTH_REQUIRED:
+                else:
+                    found = None
+                    if self.ctx.fast_api is not None:
+                        found = await self._discover_fast_instagram(
+                            code, deadline, expect_video=False, media_mode=request.delivery_mode is DeliveryMode.MEDIA
+                        )
+                    if found is None:
+                        found = await self._discover_post(request, code, workspace, deadline, expect_video=False)
+            except BotError as err:
+                session = self._session_runner(request)
+                if session is None or not _can_retry_with_session(err):
+                    if err.code is ErrorCode.AUTH_REQUIRED:
                         raise BotError(ErrorCode.ACCESS_RESTRICTED, err.detail, reason="login_wall") from None
-                    if gallerydl is None or err.code not in {ErrorCode.AUTH_REQUIRED, ErrorCode.ACCESS_RESTRICTED}:
-                        raise
+                    raise
+                runner, public_verified = session
+                try:
                     found = await self._discover_post(
-                        request, code, workspace, deadline, expect_video=True, signed_in_runner=gallerydl
+                        request,
+                        code,
+                        workspace,
+                        deadline,
+                        expect_video=expect_video,
+                        signed_in_runner=runner,
+                        public_verified=public_verified,
                     )
-            else:
-                found = None
-                if self.ctx.fast_api is not None:
-                    found = await self._discover_fast_instagram(
-                        code, deadline, expect_video=False, media_mode=request.delivery_mode is DeliveryMode.MEDIA
-                    )
-                if found is None:
-                    found = await self._discover_post(request, code, workspace, deadline, expect_video=False)
+                except BotError as session_err:
+                    if session_err.code is ErrorCode.AUTH_REQUIRED:
+                        log_event(
+                            log,
+                            logging.WARNING,
+                            "configured Instagram session could not authenticate for gated post",
+                            post_hint=hint,
+                        )
+                        raise BotError(
+                            ErrorCode.ACCESS_RESTRICTED, session_err.detail, reason="login_wall"
+                        ) from None
+                    raise
         self.cache.put(request.job_id, found)
         return found.manifest
 
-    def _owner_reel_runner(self, request: ExtractionRequest) -> GalleryDlRunner | None:
+    def _session_runner(self, request: ExtractionRequest) -> tuple[GalleryDlRunner, bool] | None:
+        if request.post_hint not in {"reel", "post"}:
+            return None
+        if self._public_session_gallerydl is not None:
+            return self._public_session_gallerydl, True
         if (
-            request.post_hint == "reel"
+            self._reel_gallerydl is not None
+            and request.owner_id > 0
             and request.owner_id == request.chat_id
             and request.owner_id in self._reel_owner_ids
         ):
-            return self._reel_gallerydl
+            return self._reel_gallerydl, False
         return None
 
     async def _discover_anonymous_reel(
@@ -483,12 +525,14 @@ class InstagramAdapter:
         *,
         expect_video: bool,
         signed_in_runner: GalleryDlRunner | None = None,
+        public_verified: bool = False,
     ) -> Discovered:
         gallerydl = signed_in_runner or self.ctx.gallerydl
         signed_in = signed_in_runner is not None
         dump = await gallerydl.discover(
             request.extraction_url, workspace, deadline, options=GD_OPTIONS,
-            hint="reel" if signed_in else "post", use_cookies=signed_in, session_supported=signed_in,
+            hint="reel" if (signed_in and expect_video) else "post",
+            use_cookies=signed_in, session_supported=signed_in,
         )  # fmt: skip
         directory = dump.directories[0] if dump.directories else {}
         if str(directory.get("post_shortcode") or "") != code:
@@ -504,16 +548,27 @@ class InstagramAdapter:
             # A /reel/ link must yield a video; a photo here is a preview image standing in for it.
             raise BotError(ErrorCode.EXTRACTOR_CHANGED, "reel resolved to a photo only", reason="preview_only")
         if signed_in:
-            if (
-                len(dump.files) != 1
-                or len(items) != 1
-                or items[0].kind is not ItemKind.VIDEO
-                or items[0].num != 1
-                or dump.files[0].get("shortcode") != code
-                or directory.get("sidecar_media_id")
-                or dump.warnings.skipped_media
-            ):
-                raise BotError(ErrorCode.EXTRACTOR_CHANGED, "signed-in Reel lookup did not return exactly one video")
+            if expect_video:
+                if (
+                    len(dump.files) != 1
+                    or len(items) != 1
+                    or items[0].kind is not ItemKind.VIDEO
+                    or items[0].num != 1
+                    or dump.files[0].get("shortcode") != code
+                    or directory.get("sidecar_media_id")
+                    or dump.warnings.skipped_media
+                ):
+                    raise BotError(
+                        ErrorCode.EXTRACTOR_CHANGED, "signed-in Reel lookup did not return exactly one video"
+                    )
+            else:
+                if dump.warnings.skipped_media:
+                    raise BotError(ErrorCode.EXTRACTOR_CHANGED, "signed-in post lookup skipped media")
+                for file_meta in dump.files:
+                    f_post = str(file_meta.get("post_shortcode") or "")
+                    f_code = str(file_meta.get("shortcode") or "")
+                    if (f_post and f_post != code) or (not f_post and f_code and f_code != code):
+                        raise BotError(ErrorCode.EXTRACTOR_CHANGED, "signed-in post lookup returned another post")
             if restricted_marker(directory):
                 raise BotError(ErrorCode.ACCESS_RESTRICTED, reason="restricted_audience")
             await self._verify_reel_profile(gallerydl, directory, workspace, deadline)
@@ -521,7 +576,7 @@ class InstagramAdapter:
         nums = [i.num for i in items]
         gaps = gaps_in_numbering(nums)
         # gallery-dl may count the Reel's separate background music even with audio downloads disabled.
-        declared = 1 if signed_in else directory.get("count")
+        declared = 1 if (signed_in and expect_video) else directory.get("count")
         warned = dump.warnings.skipped_media
         manifest = PostManifest(
             platform=Platform.INSTAGRAM,
@@ -531,7 +586,7 @@ class InstagramAdapter:
                 if len(items) > 1
                 else (PostType.VIDEO if items[0].kind is ItemKind.VIDEO else PostType.PHOTO)
             ),
-            access=Access.PERMITTED_OWNER if signed_in else Access.PERMITTED_PUBLIC,
+            access=Access.PERMITTED_PUBLIC if (not signed_in or public_verified) else Access.PERMITTED_OWNER,
             expected_count=max(max(nums), declared if isinstance(declared, int) else 0),
             # gallery-dl's `count` is computed AFTER it drops items, so it proves nothing by itself;
             # completeness rests on "no numbering gap and no skip warning".
@@ -556,7 +611,7 @@ class InstagramAdapter:
             urls={i.num - 1: (i.url, i.extension) for i in items if i.url},
             direct_telegram_ok=all_direct and not signed_in,
             use_cookies=signed_in,
-            hint="reel" if signed_in else "post",
+            hint="reel" if (signed_in and expect_video) else "post",
         )
 
     async def _verify_reel_profile(
@@ -944,12 +999,12 @@ class InstagramAdapter:
         match = _POST_CODE.search(request.extraction_url)
         shortcode = match.group("code") if match else None
         ctx = self.ctx.for_download(request)
-        signed_in = found.manifest.access is Access.PERMITTED_OWNER
+        signed_in = found.use_cookies and found.hint != "story"
         if signed_in:
-            gallerydl = self._owner_reel_runner(request)
-            if gallerydl is None:
+            session = self._session_runner(request)
+            if session is None:
                 raise BotError(ErrorCode.ACCESS_RESTRICTED)
-            ctx = replace(ctx, gallerydl=gallerydl)
+            ctx = replace(ctx, gallerydl=session[0])
         return await fetch_via_gallerydl(
             ctx,
             found,
@@ -959,7 +1014,8 @@ class InstagramAdapter:
             options=GD_OPTIONS,
             use_cookies=found.use_cookies,
             hint=found.hint or "post",
-            session_supported=True,
+            session_supported=signed_in or found.hint == "story",
+            direct_headers={"Referer": INSTAGRAM_REFERER},
             mode=request.source_merge_mode,
             # Stories have no yt-dlp fallback: its story extractor returns the whole reel, so matching
             # the right entry would be guesswork.

@@ -325,8 +325,9 @@ class JobRunner:
 
     def _is_reel_owner_dm(self, job, validated: ValidatedUrl) -> bool:
         return (
-            job.platform is Platform.INSTAGRAM
-            and validated.post_hint == "reel"
+            not self.settings.instagram_session_for_public_posts
+            and job.platform is Platform.INSTAGRAM
+            and validated.post_hint in {"reel", "post"}
             and job.owner_id > 0
             and job.chat_id == job.owner_id
             and job.owner_id in self.settings.instagram_reel_owner_ids
@@ -813,8 +814,7 @@ class JobRunner:
         owner_reel = (
             manifest.access is Access.PERMITTED_OWNER
             and manifest.platform is request.platform is Platform.INSTAGRAM
-            and manifest.post_type is PostType.VIDEO
-            and request.post_hint == "reel"
+            and request.post_hint in {"reel", "post"}
             and request.owner_id > 0
             and request.chat_id == request.owner_id
             and request.owner_id in self.settings.instagram_reel_owner_ids

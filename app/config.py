@@ -139,6 +139,9 @@ class Settings(BaseSettings):
     work_dir: Path = Path("tmp/jobs")
     instagram_cookies_file: Path | None = None
     instagram_reel_cookies_file: Path | None = None
+    # When true, use an authorized 18+ Instagram session (INSTAGRAM_REEL_COOKIES_FILE or INSTAGRAM_COOKIES_FILE)
+    # as a fallback for login/age-gated public /reel/ and /p/ posts for all users after proving is_private is False.
+    instagram_session_for_public_posts: bool = False
 
     # --- extractor worker boundary ---------------------------------------------------
     worker_mode: Literal["inprocess", "remote"] = "inprocess"
@@ -202,6 +205,12 @@ class Settings(BaseSettings):
         if not self.instagram_reel_cookies_file:
             return frozenset()
         return frozenset(self.allowed_user_ids) | frozenset(self.admin_user_ids)
+
+    @property
+    def instagram_public_session_cookies_file(self) -> Path | None:
+        if not self.instagram_session_for_public_posts:
+            return None
+        return self.instagram_reel_cookies_file or self.instagram_cookies_file
 
     def effective_admin_ids(self) -> list[int]:
         """Admins allowed to run /stats, /ban, /unban and receive alerts."""

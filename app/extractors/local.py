@@ -125,10 +125,20 @@ class LocalExtractionBackend:
                 max_bytes=settings.max_temp_bytes_per_job,
                 min_free_bytes=settings.min_free_disk_bytes,
             )
+        public_session_gallerydl = None
+        if settings.instagram_public_session_cookies_file is not None:
+            public_session_gallerydl = GalleryDlRunner(
+                self.runner,
+                proxy=proxy,
+                cookies=settings.instagram_public_session_cookies_file,
+                max_bytes=settings.max_temp_bytes_per_job,
+                min_free_bytes=settings.min_free_disk_bytes,
+            )
         self.adapters = adapters or build_adapters(
             ctx,
             reel_gallerydl=reel_gallerydl,
             reel_owner_ids=settings.instagram_reel_owner_ids,
+            public_session_gallerydl=public_session_gallerydl,
             cache_capacity=max(128, settings.max_concurrent_jobs * 4),
         )
         self.resolver = resolver or ShortLinkResolver(
