@@ -1,4 +1,4 @@
-"""Fast in-process async HTTP metadata extractors (FxTwitter, X Syndication, TikTok web JSON, Instagram public posts).
+"""Fast in-process async HTTP metadata extractors (FxTwitter, VxTwitter, X Syndication, TikTok, Instagram).
 
 Eliminates cold subprocess startup and uncached guest-token rate limits for public X/Twitter,
 TikTok, and Instagram posts while preserving strict single-post identity verification:
@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import re
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -24,7 +25,14 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 
-from app.core.contracts import FormatDescriptor, ItemKind, PostDetails, clean_post_description, parse_engagement_count
+from app.core.contracts import (
+    FormatDescriptor,
+    ItemKind,
+    PostDetails,
+    clean_audio_tag,
+    clean_post_description,
+    parse_engagement_count,
+)
 from app.core.deadline import Deadline
 from app.core.errors import BotError, ErrorCode
 from app.core.net_guard import PinnedResolver, Resolver, host_matches, is_ip_literal, tuned_socket_factory
@@ -34,7 +42,13 @@ from app.extractors.ytdlp_runner import YtFormatSource, parse_cookie_header
 log = logging.getLogger(__name__)
 
 FXTWITTER_BASE = "https://api.fxtwitter.com"
+VXTWITTER_BASE = "https://api.vxtwitter.com"
 SYNDICATION_BASE = "https://cdn.syndication.twimg.com"
+_VX_429_DIRECT_COOLDOWN_SECONDS = 60.0
+_VX_429_PROXY_COOLDOWN_SECONDS = 15.0
+_VX_429_MAX_COOLDOWN_SECONDS = 300.0
+_SYN_403_THRESHOLD = 2
+_SYN_403_COOLDOWN_SECONDS = 300.0
 TIKTOK_BASE = "https://www.tiktok.com"
 INSTAGRAM_BASE = "https://www.instagram.com"
 DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; telegram-media-downloader)"
@@ -106,7 +120,16 @@ class FastXResult:
     tweet_id: str
     items: list[FastMediaItem] = field(default_factory=list)
     text_only: bool = False  # True only when the tweet was positively confirmed to have no media/card
-    not_found: bool = False  # True only when both FxTwitter and Syndication returned HTTP 404
+    not_found: bool = False  # True only when deletion/404 was positively confirmed
+    restricted: bool = False  # True only when private/protected access restriction was confirmed
+
+
+@dataclass(frozen=True)
+class TikTokSoundtrackMeta:
+    urls: tuple[str, ...] = ()
+    title: str | None = None
+    performer: str | None = None
+    cover_urls: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -120,6 +143,9 @@ class FastTikTokResult:
     duration: float | None = None
     photos: list[FastMediaItem] = field(default_factory=list)
     soundtrack_urls: tuple[str, ...] = ()
+    soundtrack_title: str | None = None
+    soundtrack_performer: str | None = None
+    soundtrack_cover_urls: tuple[str, ...] = ()
     stats: PostDetails | None = None
     download_source: YtFormatSource | None = None
 
@@ -347,6 +373,70 @@ def parse_fxtwitter(data: Any, tweet_id: str, *, allow_http: bool = False) -> Fa
     return FastXResult(tweet_id=tweet_id, items=items, text_only=False)
 
 
+def parse_vxtwitter(data: Any, tweet_id: str, *, allow_http: bool = False) -> FastXResult | None:
+    """Parse `api.vxtwitter.com` JSON for ONE exact tweet (outer tweet media only; never retweets or QRTs)."""
+    if not isinstance(data, dict):
+        return None
+    if str(data.get("tweetID") or "") != tweet_id:
+        return None
+    if data.get("retweet") or data.get("retweetURL"):
+        return None
+    raw_media = data.get("media_extended")
+    if not isinstance(raw_media, list) or not raw_media:
+        if data.get("hasMedia") or data.get("article") or data.get("pollData"):
+            return None
+        return FastXResult(tweet_id=tweet_id, items=[], text_only=True)
+    items: list[FastMediaItem] = []
+    for idx, rec in enumerate(raw_media, 1):
+        if not isinstance(rec, dict):
+            return None
+        mtype = str(rec.get("type") or "").lower()
+        size = rec.get("size") if isinstance(rec.get("size"), dict) else {}
+        w, h = _pos_int(size.get("width")), _pos_int(size.get("height"))
+        raw_url = rec.get("url")
+        if not isinstance(raw_url, str) or not _url_allowed(raw_url, allow_http=allow_http):
+            return None
+        if mtype in {"image", "photo"}:
+            url, ext = _photo_url_and_ext(raw_url)
+            if not _SAFE_EXT.fullmatch(ext):
+                return None
+            items.append(
+                FastMediaItem(
+                    num=idx,
+                    kind=ItemKind.PHOTO,
+                    source_item_id=f"{tweet_id}:{idx}",
+                    url=url,
+                    extension=ext,
+                    width=w,
+                    height=h,
+                )
+            )
+        elif mtype in {"video", "gif", "animated_gif"}:
+            if ".m3u8" in raw_url.lower():
+                return None
+            vw, vh = _dims_from_url(raw_url)
+            dur_ms = _pos_float(rec.get("duration_millis"))
+            variant = FastVideoVariant(url=raw_url, bitrate=0, width=vw or w, height=vh or h, ext="mp4")
+            items.append(
+                FastMediaItem(
+                    num=idx,
+                    kind=ItemKind.VIDEO,
+                    source_item_id=f"{tweet_id}:{idx}",
+                    url=raw_url,
+                    extension="mp4",
+                    width=w or vw,
+                    height=h or vh,
+                    duration=(dur_ms / 1000.0) if dur_ms else None,
+                    variants=(variant,),
+                )
+            )
+        else:
+            return None
+    if not items:
+        return None
+    return FastXResult(tweet_id=tweet_id, items=items, text_only=False)
+
+
 def parse_syndication(data: Any, tweet_id: str, *, allow_http: bool = False) -> FastXResult | None:
     """Parse X's public `cdn.syndication.twimg.com/tweet-result` JSON for ONE exact tweet."""
     if not isinstance(data, dict):
@@ -357,8 +447,11 @@ def parse_syndication(data: Any, tweet_id: str, *, allow_http: bool = False) -> 
         if isinstance(tomb, dict):
             raw_text = tomb.get("text")
             t_text = str(raw_text.get("text") if isinstance(raw_text, dict) else raw_text or "").lower()
-        if any(tok in t_text for tok in ("age", "login", "log in", "protected", "sensitive")):
-            return None  # let gallery-dl classify access restrictions
+        if not t_text or any(
+            tok in t_text
+            for tok in ("age", "adult", "login", "log in", "protected", "sensitive", "withheld", "unable to view")
+        ):
+            return None  # empty or restriction tombstone: never misreport as deleted
         return FastXResult(tweet_id=tweet_id, items=[], not_found=True)
     if str(data.get("id_str") or "") != tweet_id:
         return None
@@ -510,6 +603,8 @@ def _safe_format_base(raw: str, fallback: str, used: set[str]) -> str:
 def _extract_url_list(val: Any) -> list[str]:
     if isinstance(val, str) and val:
         return [val]
+    if isinstance(val, list):
+        return [u for u in val if isinstance(u, str) and u]
     if isinstance(val, dict):
         raw = val.get("UrlList") or val.get("urlList")
         if isinstance(raw, list):
@@ -517,11 +612,9 @@ def _extract_url_list(val: Any) -> list[str]:
     return []
 
 
-def tiktok_soundtrack_urls(music: Any, *, allow_http: bool = False) -> tuple[str, ...]:
-    if not isinstance(music, dict):
-        return ()
+def _tiktok_music_urls(raw: Any, *, allow_http: bool = False) -> tuple[str, ...]:
     urls: list[str] = []
-    for url in dict.fromkeys(_extract_url_list(music.get("playUrl"))):
+    for url in dict.fromkeys(_extract_url_list(raw)):
         try:
             if _url_allowed(url, allow_http=allow_http) and (allow_http or urlsplit(url).port in (None, 443)):
                 urls.append(url)
@@ -530,6 +623,26 @@ def tiktok_soundtrack_urls(music: Any, *, allow_http: bool = False) -> tuple[str
         if len(urls) == 2:
             break
     return tuple(urls)
+
+
+def tiktok_soundtrack_urls(music: Any, *, allow_http: bool = False) -> tuple[str, ...]:
+    if not isinstance(music, dict):
+        return ()
+    return _tiktok_music_urls(music.get("playUrl"), allow_http=allow_http)
+
+
+def tiktok_soundtrack_meta(music: Any, *, allow_http: bool = False) -> TikTokSoundtrackMeta:
+    if not isinstance(music, dict):
+        return TikTokSoundtrackMeta()
+    urls = _tiktok_music_urls(music.get("playUrl"), allow_http=allow_http)
+    if not urls:
+        return TikTokSoundtrackMeta()
+    return TikTokSoundtrackMeta(
+        urls=urls,
+        title=clean_audio_tag(music.get("title")),
+        performer=clean_audio_tag(music.get("authorName")),
+        cover_urls=_tiktok_music_urls(music.get("coverThumb"), allow_http=allow_http),
+    )
 
 
 def _tiktok_audio_streams(
@@ -680,13 +793,19 @@ def parse_tiktok_rehydration(
                     height=_int_like(img.get("imageHeight")),
                 )
             )
+        soundtrack = (
+            tiktok_soundtrack_meta(item.get("music"), allow_http=allow_http)
+            if len(raw_images) == 1
+            else TikTokSoundtrackMeta()
+        )
         return FastTikTokResult(
             post_id=post_id,
             is_photo=True,
             photos=photos,
-            soundtrack_urls=tiktok_soundtrack_urls(item.get("music"), allow_http=allow_http)
-            if len(raw_images) == 1
-            else (),
+            soundtrack_urls=soundtrack.urls,
+            soundtrack_title=soundtrack.title,
+            soundtrack_performer=soundtrack.performer,
+            soundtrack_cover_urls=soundtrack.cover_urls,
             stats=tiktok_post_details(item),
         )
 
@@ -1216,6 +1335,31 @@ def parse_instagram_polaris(
     )
 
 
+def _has_instagram_age_gate(data: Any) -> bool:
+    """Detect Instagram's logged-out `PolarisErrorRoot` age-restriction props without matching 404 pages."""
+    stack: list[Any] = [data]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            page_logging = cur.get("page_logging")
+            if (
+                cur.get("page_type") == "MEDIA"
+                and isinstance(page_logging, dict)
+                and page_logging.get("name") == "httpErrorPage"
+            ):
+                age = cur.get("restricted_age")
+                if (type(age) is int and age > 0) or cur.get("failure_reason") == "MA":
+                    return True
+            for v in cur.values():
+                if isinstance(v, dict | list):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, dict | list):
+                    stack.append(v)
+    return False
+
+
 def parse_instagram_html(
     html: str,
     shortcode: str,
@@ -1223,20 +1367,34 @@ def parse_instagram_html(
     allow_http: bool = False,
 ) -> FastInstagramResult | None:
     """Extract and parse `xig_polaris_media` from an Instagram public post HTML page."""
-    if not _IG_SHORTCODE_RE.fullmatch(shortcode) or "xig_polaris_media" not in html:
+    if not _IG_SHORTCODE_RE.fullmatch(shortcode):
         return None
-    for match in _IG_SJS_RE.finditer(html):
-        raw = match.group(1)
-        if "xig_polaris_media" not in raw:
-            continue
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            continue
-        for polaris in _iter_polaris_media(data):
-            parsed = parse_instagram_polaris(polaris, shortcode, allow_http=allow_http)
-            if parsed is not None:
-                return parsed
+    if "xig_polaris_media" in html:
+        for match in _IG_SJS_RE.finditer(html):
+            raw = match.group(1)
+            if "xig_polaris_media" not in raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            for polaris in _iter_polaris_media(data):
+                parsed = parse_instagram_polaris(polaris, shortcode, allow_http=allow_http)
+                if parsed is not None:
+                    return parsed
+    if "httpErrorPage" in html and ("restricted_age" in html or "failure_reason" in html):
+        for match in _IG_SJS_RE.finditer(html):
+            raw = match.group(1)
+            if "httpErrorPage" not in raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            if _has_instagram_age_gate(data):
+                raise BotError(
+                    ErrorCode.ACCESS_RESTRICTED, "Instagram age-restricted post", reason="login_wall"
+                )
     return None
 
 
@@ -1251,22 +1409,29 @@ class FastApiClient:
         request_timeout: float = 7.0,
         connection_limit: int = 64,
         fxtwitter_base: str = FXTWITTER_BASE,
+        vxtwitter_base: str = VXTWITTER_BASE,
         syndication_base: str = SYNDICATION_BASE,
         tiktok_base: str = TIKTOK_BASE,
         instagram_base: str = INSTAGRAM_BASE,
         allow_http: bool = False,
         connector_factory: Callable[[], aiohttp.BaseConnector] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._proxy = proxy
         self._dns = dns
         self._timeout = request_timeout
         self._conn_limit = max(16, connection_limit)
         self._fx_base = fxtwitter_base.rstrip("/")
+        self._vx_base = vxtwitter_base.rstrip("/")
         self._syn_base = syndication_base.rstrip("/")
         self._tiktok_base = tiktok_base.rstrip("/")
         self._instagram_base = instagram_base.rstrip("/")
         self._allow_http = allow_http
         self._connector_factory = connector_factory
+        self._clock = clock
+        self._vx_retry_at: float = 0.0
+        self._syn_403_streak: int = 0
+        self._syn_retry_at: float = 0.0
         self._session: aiohttp.ClientSession | None = None
 
     def _get_session(self) -> aiohttp.ClientSession:
@@ -1300,6 +1465,21 @@ class FastApiClient:
         if self._session is not None and not self._session.closed:
             await self._session.close()
 
+    def _note_vx_status(self, status: int, retry_after: float | None = None) -> None:
+        if status != 429:
+            return
+        base = _VX_429_PROXY_COOLDOWN_SECONDS if self._proxy else _VX_429_DIRECT_COOLDOWN_SECONDS
+        cooldown = max(base, min(retry_after or base, _VX_429_MAX_COOLDOWN_SECONDS))
+        self._vx_retry_at = max(self._vx_retry_at, self._clock() + cooldown)
+
+    def _note_syn_status(self, status: int) -> None:
+        if status == 403:
+            self._syn_403_streak += 1
+            if self._syn_403_streak >= _SYN_403_THRESHOLD:
+                self._syn_retry_at = max(self._syn_retry_at, self._clock() + _SYN_403_COOLDOWN_SECONDS)
+        elif status in {200, 404}:
+            self._syn_403_streak = 0
+
     async def _get_json(self, url: str, deadline: Deadline) -> tuple[int, Any | None]:
         deadline.check()
         cap = min(self._timeout, deadline.remaining())
@@ -1312,6 +1492,8 @@ class FastApiClient:
                 proxy=self._proxy,
                 timeout=timeout,
             ) as resp:
+                if resp.status == 429 and url.startswith(self._vx_base):
+                    self._note_vx_status(429, parse_retry_after(resp.headers.get("Retry-After")))
                 if resp.status != 200:
                     return resp.status, None
                 return 200, await resp.json(content_type=None)
@@ -1324,89 +1506,130 @@ class FastApiClient:
             return 0, None
 
     async def discover_x(
-        self, tweet_id: str, username: str | None, deadline: Deadline, *, hedge_delay: float = 0.5
+        self, tweet_id: str, username: str | None, deadline: Deadline, *, hedge_delay: float = 1.5
     ) -> FastXResult | None:
-        """Try FxTwitter first, hedging with X Syndication if FxTwitter is slow; return `None` to fall back."""
+        """Try FxTwitter first, hedge with VxTwitter, then fall back to X Syndication (or `None`)."""
         user_seg = username if (username and re.fullmatch(r"[A-Za-z0-9_]{1,15}", username)) else "i"
         fx_url = f"{self._fx_base}/{user_seg}/status/{tweet_id}"
+        vx_url = f"{self._vx_base}/{user_seg}/status/{tweet_id}"
         tok = syndication_token(tweet_id)
         syn_url = f"{self._syn_base}/tweet-result?id={tweet_id}&lang=en&token={tok}"
 
         def _parse_fx(data: Any | None) -> FastXResult | None:
             return parse_fxtwitter(data, tweet_id, allow_http=self._allow_http) if data is not None else None
 
+        def _parse_vx(data: Any | None) -> FastXResult | None:
+            return parse_vxtwitter(data, tweet_id, allow_http=self._allow_http) if data is not None else None
+
         def _parse_syn(data: Any | None) -> FastXResult | None:
             return parse_syndication(data, tweet_id, allow_http=self._allow_http) if data is not None else None
 
+        vx_allowed = self._clock() >= self._vx_retry_at
         fx_task: asyncio.Task[tuple[int, Any | None]] = asyncio.create_task(self._get_json(fx_url, deadline))
-        syn_task: asyncio.Task[tuple[int, Any | None]] | None = None
+        vx_task: asyncio.Task[tuple[int, Any | None]] | None = None
+        fx_status, fx_data, fx_res = 0, None, None
+        vx_data, vx_res = None, None
         try:
-            # Wait briefly for FxTwitter alone so the normal fast path never makes a redundant Syndication call.
-            done, _ = await asyncio.wait({fx_task}, timeout=max(0.0, hedge_delay))
-            if fx_task in done:
-                fx_status, fx_data = fx_task.result()
+            if not vx_allowed:
+                # VxTwitter is in HTTP 429 cooldown: let its per-IP window reset instead of extending the limit.
+                fx_status, fx_data = await fx_task
                 fx_res = _parse_fx(fx_data)
                 if fx_res is not None and fx_res.items:
                     return fx_res
-                syn_status, syn_data = await self._get_json(syn_url, deadline)
-                syn_res = _parse_syn(syn_data)
-                if syn_res is not None and syn_res.items:
-                    return syn_res
             else:
-                # FxTwitter is slow/stalled: hedge with Syndication while keeping FxTwitter in flight.
-                syn_task = asyncio.create_task(self._get_json(syn_url, deadline))
-                done, _ = await asyncio.wait({fx_task, syn_task}, return_when=asyncio.FIRST_COMPLETED)
-                fx_status, fx_data, fx_res = 0, None, None
-                syn_status, syn_data, syn_res = 0, None, None
+                # Wait briefly for FxTwitter alone (multi-variant bitrates + cards) before hedging with VxTwitter.
+                done, _ = await asyncio.wait({fx_task}, timeout=max(0.0, hedge_delay))
                 if fx_task in done:
                     fx_status, fx_data = fx_task.result()
                     fx_res = _parse_fx(fx_data)
                     if fx_res is not None and fx_res.items:
                         return fx_res
-                if syn_task in done:
-                    syn_status, syn_data = syn_task.result()
-                    syn_res = _parse_syn(syn_data)
-                    if syn_res is not None and syn_res.items:
-                        return syn_res
-                if fx_task not in done:
-                    # If Syndication already confirmed text-only/deleted, give a slow FxTwitter a short grace window
-                    # instead of stalling the whole 7s timeout when FxTwitter is down or unreachable.
-                    if syn_res is not None and (syn_res.text_only or syn_res.not_found):
-                        fx_done, _ = await asyncio.wait({fx_task}, timeout=1.5)
-                        if fx_task in fx_done:
-                            fx_status, fx_data = fx_task.result()
-                            fx_res = _parse_fx(fx_data)
-                            if fx_res is not None and fx_res.items:
-                                return fx_res
-                    else:
-                        fx_status, fx_data = await fx_task
+                    vx_status, vx_data = await self._get_json(vx_url, deadline)
+                    self._note_vx_status(vx_status)
+                    vx_res = _parse_vx(vx_data)
+                    if vx_res is not None and vx_res.items:
+                        return vx_res
+                else:
+                    # FxTwitter is slow/stalled: hedge with VxTwitter while keeping FxTwitter in flight.
+                    vx_task = asyncio.create_task(self._get_json(vx_url, deadline))
+                    done, _ = await asyncio.wait({fx_task, vx_task}, return_when=asyncio.FIRST_COMPLETED)
+                    if fx_task in done:
+                        fx_status, fx_data = fx_task.result()
                         fx_res = _parse_fx(fx_data)
                         if fx_res is not None and fx_res.items:
                             return fx_res
-                if syn_task not in done:
-                    syn_status, syn_data = await syn_task
-                    syn_res = _parse_syn(syn_data)
-                    if syn_res is not None and syn_res.items:
-                        return syn_res
+                    if vx_task in done:
+                        vx_status, vx_data = vx_task.result()
+                        self._note_vx_status(vx_status)
+                        vx_res = _parse_vx(vx_data)
+                        if vx_res is not None and vx_res.items:
+                            return vx_res
+                    if fx_task not in done:
+                        # If VxTwitter already confirmed text-only, give a slow FxTwitter a short grace window
+                        # instead of stalling the whole timeout when FxTwitter is down or throttled.
+                        if vx_res is not None and vx_res.text_only:
+                            fx_done, _ = await asyncio.wait({fx_task}, timeout=1.5)
+                            if fx_task in fx_done:
+                                fx_status, fx_data = fx_task.result()
+                                fx_res = _parse_fx(fx_data)
+                                if fx_res is not None and fx_res.items:
+                                    return fx_res
+                        else:
+                            fx_status, fx_data = await fx_task
+                            fx_res = _parse_fx(fx_data)
+                            if fx_res is not None and fx_res.items:
+                                return fx_res
+                    if vx_task not in done:
+                        vx_status, vx_data = await vx_task
+                        self._note_vx_status(vx_status)
+                        vx_res = _parse_vx(vx_data)
+                        if vx_res is not None and vx_res.items:
+                            return vx_res
 
-            # Short-circuit when both endpoints agree, or when Syndication positively confirms
-            # text-only / deleted while FxTwitter had a transport timeout (`fx_status == 0`).
-            if (
-                syn_res is not None
-                and syn_res.text_only
-                and (fx_status == 0 or (fx_res is not None and fx_res.text_only))
-            ):
-                return syn_res
-            if syn_res is not None and syn_res.not_found and fx_status in {0, 404}:
-                return syn_res
-            if fx_status == 404 and syn_status == 404:
-                return FastXResult(tweet_id=tweet_id, items=[], not_found=True)
+            # FxTwitter explicitly signals private/protected tweets with HTTP 401; stop once VxTwitter has no media.
+            if fx_status == 401:
+                return FastXResult(tweet_id=tweet_id, items=[], restricted=True)
+
+            # Confirm text-only when VxTwitter positively parsed this exact tweet with no media/article/poll
+            # and FxTwitter agreed, timed out/404'd, or returned a sensitive tweet without media/card/external.
+            if vx_res is not None and vx_res.text_only:
+                fx_tweet = fx_data.get("tweet") if isinstance(fx_data, dict) else None
+                fx_sensitive_no_media = (
+                    isinstance(fx_tweet, dict)
+                    and str(fx_tweet.get("id") or "") == tweet_id
+                    and not fx_tweet.get("media")
+                    and not fx_tweet.get("external")
+                    and not fx_tweet.get("card")
+                    and not (
+                        fx_tweet.get("retweeted") or fx_tweet.get("retweeted_status") or fx_tweet.get("is_retweet")
+                    )
+                )
+                if fx_status in {0, 404} or (fx_res is not None and fx_res.text_only) or fx_sensitive_no_media:
+                    return vx_res
+
+            # Fallback fast-API check: X Syndication (skipped temporarily after repeated HTTP 403s).
+            if self._clock() >= self._syn_retry_at:
+                syn_status, syn_data = await self._get_json(syn_url, deadline)
+                self._note_syn_status(syn_status)
+                syn_res = _parse_syn(syn_data)
+                if syn_res is not None and syn_res.items:
+                    return syn_res
+                if (
+                    syn_res is not None
+                    and syn_res.text_only
+                    and (fx_status == 0 or (fx_res is not None and fx_res.text_only))
+                ):
+                    return syn_res
+                if syn_res is not None and syn_res.not_found and fx_status in {0, 404}:
+                    return syn_res
+                if fx_status == 404 and syn_status == 404:
+                    return FastXResult(tweet_id=tweet_id, items=[], not_found=True)
             return None
         finally:
-            for task in (fx_task, syn_task):
+            for task in (fx_task, vx_task):
                 if task is not None and not task.done():
                     task.cancel()
-            for task in (fx_task, syn_task):
+            for task in (fx_task, vx_task):
                 if task is not None:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await task

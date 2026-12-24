@@ -64,7 +64,7 @@ _TT_SHORT_PATH = re.compile(r"^/(?P<code>[A-Za-z0-9]{5,32})/?$")
 _TT_T_SHORT = re.compile(r"^/t/(?P<code>[A-Za-z0-9]{5,32})/?$")
 
 _IG_POST = re.compile(
-    r"^/(?:(?P<user>[A-Za-z0-9._]{1,30})/)?(?P<kind>p|reel|reels|tv)/(?P<code>[A-Za-z0-9_\-]{5,32})/?$"
+    r"^/(?:(?P<user>[A-Za-z0-9._]{1,30})/)?(?P<kind>p|reel|reels|tv)/(?P<code>[A-Za-z0-9_\-]{5,40})/?$"
 )
 _IG_STORY = re.compile(r"^/stories/(?P<user>[A-Za-z0-9._]{1,30})/(?P<id>\d{8,25})/?$")
 _IG_STORY_NO_ID = re.compile(r"^/stories/(?P<user>[A-Za-z0-9._]{1,30})/?$")
@@ -72,7 +72,7 @@ _IG_HIGHLIGHT = re.compile(r"^/stories/highlights(?:/|$)")
 _IG_SHARE = re.compile(r"^/share/(?:(?:p|reel|reels)/)?(?P<code>[A-Za-z0-9_\-]{5,40})/?$")
 
 _X_STATUS = re.compile(
-    r"^/(?P<user>[A-Za-z0-9_]{1,15}|i(?:/web)?)/status/(?P<id>\d{5,25})"
+    r"^/(?P<user>[A-Za-z0-9_]{1,15}|i(?:/web)?)/status(?:es)?/(?P<id>\d{5,25})"
     r"(?:/(?:photo|video)/\d{1,2})?/?$"
 )
 

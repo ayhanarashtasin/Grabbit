@@ -227,9 +227,7 @@ _REASON_TEXT = {
     ("AUTH_REQUIRED", "story"): (
         "This public Story requires an authorized Instagram session. The bot owner needs to configure it."
     ),
-    ("AUTH_REQUIRED", "reel_login"): (
-        "Instagram requires a sign-in for this Reel. Signed-in access isn't available here."
-    ),
+    ("AUTH_REQUIRED", "reel_login"): "🔒 I can only grab publicly accessible posts.",
 }
 
 _CODE_TEXT = {

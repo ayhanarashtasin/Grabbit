@@ -144,6 +144,7 @@ async def cmd_audio(
     if len(urls) != 1:
         await message.answer(messages.tr(lang, "audio_usage", messages.AUDIO_USAGE))
         return
+    validated = validate_url(urls[0], extra_hosts=ctx.extra_hosts)
     in_burst = False
     if not is_admin:
         allowed, in_burst, retry_after = ctx.rate_limiter.check_or_defer(owner_id)
@@ -152,7 +153,9 @@ async def cmd_audio(
                 await message.reply(messages.daily_limit_text(ctx.rate_limiter.per_day, lang=lang))
             log_event(log, logging.INFO, "user daily limit reached", user_id=owner_id, retry_after=retry_after)
             return
-    await _submit_link(message, ctx, owner_id, urls[0], audio_only=True, in_burst=in_burst, lang=lang)
+    await _submit_link(
+        message, ctx, owner_id, urls[0], audio_only=True, validated=validated, in_burst=in_burst, lang=lang
+    )
 
 
 async def cmd_cancel(message: Message, ctx: AppContext, owner_id: int, lang: str | None = None) -> None:
@@ -254,24 +257,46 @@ async def on_text(
         if not validated_urls:
             return
         urls = [v.original_url for v in validated_urls]
+    if len(urls) > MAX_BATCH_LINKS:
+        await message.reply(messages.BATCH_TOO_LARGE)
+        return
+    single: ValidatedUrl | None = None
+    links: list[tuple[int, ValidatedUrl]] | None = None
+    skipped: list[tuple[int, BotError]] = []
+    if len(urls) == 1:
+        single = validated_urls[0] if validated_urls else validate_url(urls[0], extra_hosts=ctx.extra_hosts)
+        cost = 1
+    else:
+        if validated_urls is not None:
+            links = list(enumerate(validated_urls, start=1))
+        else:
+            links = []
+            for number, url in enumerate(urls, start=1):
+                try:
+                    links.append((number, validate_url(url, extra_hosts=ctx.extra_hosts)))
+                except BotError as error:
+                    skipped.append((number, error))
+            if not links:
+                await message.reply(messages.batch_receipt(queued=0, total=len(urls), skipped=skipped))
+                return
+        cost = len(links)
     in_burst = False
     if not is_admin:
-        cost = 1 if len(urls) > MAX_BATCH_LINKS else len(urls)
         allowed, in_burst, retry_after = ctx.rate_limiter.check_or_defer(owner_id, cost=cost)
         if not allowed:
             if ctx.rate_limiter.should_notify(owner_id, f"daily:{message.chat.id}"):
                 await message.reply(messages.daily_limit_text(ctx.rate_limiter.per_day, lang=lang))
             log_event(log, logging.INFO, "user daily limit reached", user_id=owner_id, retry_after=retry_after)
             return
-    if len(urls) > 1:
-        await _submit_batch(message, ctx, owner_id, urls, prevalidated=validated_urls, lang=lang)
+    if links is not None:
+        await _submit_batch(message, ctx, owner_id, urls, links=links, skipped=skipped, lang=lang)
         return
     await _submit_link(
         message,
         ctx,
         owner_id,
         urls[0],
-        validated=validated_urls[0] if validated_urls else None,
+        validated=single,
         in_burst=in_burst,
         lang=lang,
     )
@@ -339,6 +364,8 @@ async def _submit_batch(
     urls: list[str],
     *,
     prevalidated: list[ValidatedUrl] | None = None,
+    links: list[tuple[int, ValidatedUrl]] | None = None,
+    skipped: list[tuple[int, BotError]] = (),
     lang: str | None = None,
 ) -> None:
     total = len(urls)
@@ -346,35 +373,44 @@ async def _submit_batch(
         await message.reply(messages.BATCH_TOO_LARGE)
         return
 
-    links: list[tuple[int, ValidatedUrl]] = []
-    skipped: list[tuple[int, BotError]] = []
-    if prevalidated is not None:
-        links = list(enumerate(prevalidated, start=1))
+    resolved_links: list[tuple[int, ValidatedUrl]] = []
+    resolved_skipped: list[tuple[int, BotError]] = list(skipped)
+    if links is not None:
+        resolved_links = links
+    elif prevalidated is not None:
+        resolved_links = list(enumerate(prevalidated, start=1))
     else:
         for number, url in enumerate(urls, start=1):
             try:
                 validated = validate_url(url, extra_hosts=ctx.extra_hosts)
             except BotError as error:
-                skipped.append((number, error))
+                resolved_skipped.append((number, error))
             else:
-                links.append((number, validated))
+                resolved_links.append((number, validated))
 
-    if not links:
-        await message.reply(messages.batch_receipt(queued=0, total=total, skipped=skipped))
+    if not resolved_links:
+        await message.reply(messages.batch_receipt(queued=0, total=total, skipped=resolved_skipped))
         return
     mode = await ctx.db.get_delivery_mode(owner_id, ctx.settings.default_delivery_mode)
     result = await ctx.enqueue_batch(
         owner_id=owner_id,
         chat_id=message.chat.id,
         origin_message_id=message.message_id,
-        links=links,
+        links=resolved_links,
         total=total,
         mode=mode,
         video_cap_bytes=await ctx.db.get_video_cap(owner_id),
     )
     if result.status is SubmitStatus.ACCEPTED:
-        log_event(log, logging.INFO, "link batch accepted", queued=len(links), skipped=len(skipped), mode=mode.value)
-        await message.reply(messages.batch_receipt(queued=len(links), total=total, skipped=skipped))
+        log_event(
+            log,
+            logging.INFO,
+            "link batch accepted",
+            queued=len(resolved_links),
+            skipped=len(resolved_skipped),
+            mode=mode.value,
+        )
+        await message.reply(messages.batch_receipt(queued=len(resolved_links), total=total, skipped=resolved_skipped))
     elif result.status is SubmitStatus.USER_BUSY:
         if ctx.rate_limiter.should_notify(owner_id, f"busy:{message.chat.id}"):
             await message.reply(messages.tr(lang, "already_running", messages.ALREADY_RUNNING))

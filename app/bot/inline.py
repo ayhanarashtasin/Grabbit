@@ -18,9 +18,11 @@ from aiogram.types import (
     InlineQuery,
     InlineQueryResultArticle,
     InlineQueryResultCachedDocument,
+    InlineQueryResultCachedMpeg4Gif,
     InlineQueryResultCachedPhoto,
     InlineQueryResultCachedVideo,
     InlineQueryResultsButton,
+    InputMediaAnimation,
     InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
@@ -51,7 +53,7 @@ def _short_hash(url: str) -> str:
 
 def build_input_media(
     item: CachedMediaItem, caption: str | None
-) -> InputMediaPhoto | InputMediaVideo | InputMediaDocument:
+) -> InputMediaPhoto | InputMediaVideo | InputMediaAnimation | InputMediaDocument:
     """Build an `InputMedia*` object backed by an existing Telegram `file_id`."""
     text = caption[:INLINE_CAPTION_LIMIT] if caption else None
     if item.send_as == SendAs.VIDEO.value:
@@ -62,6 +64,14 @@ def build_input_media(
             height=item.height,
             duration=round(item.duration_seconds) if item.duration_seconds else None,
             supports_streaming=True,
+        )
+    if item.send_as == SendAs.ANIMATION.value:
+        return InputMediaAnimation(
+            media=item.file_id,
+            caption=text,
+            width=item.width,
+            height=item.height,
+            duration=round(item.duration_seconds) if item.duration_seconds else None,
         )
     if item.send_as == SendAs.PHOTO.value:
         return InputMediaPhoto(media=item.file_id, caption=text)
@@ -75,7 +85,12 @@ def _cached_inline_result(
     url: str,
     platform: Platform,
     post_id: str,
-) -> InlineQueryResultCachedVideo | InlineQueryResultCachedPhoto | InlineQueryResultCachedDocument:
+) -> (
+    InlineQueryResultCachedVideo
+    | InlineQueryResultCachedMpeg4Gif
+    | InlineQueryResultCachedPhoto
+    | InlineQueryResultCachedDocument
+):
     rid = f"cache:{_short_hash(url)}"
     caption = (f"1 / {total}\n{original_link_line(url)}" if total > 1 else original_link_line(url))[
         :INLINE_CAPTION_LIMIT
@@ -85,6 +100,10 @@ def _cached_inline_result(
     if item.send_as == SendAs.VIDEO.value:
         return InlineQueryResultCachedVideo(
             id=rid, video_file_id=item.file_id, title=title, caption=caption, reply_markup=kb
+        )
+    if item.send_as == SendAs.ANIMATION.value:
+        return InlineQueryResultCachedMpeg4Gif(
+            id=rid, mpeg4_file_id=item.file_id, title=title, caption=caption, reply_markup=kb
         )
     if item.send_as == SendAs.PHOTO.value:
         return InlineQueryResultCachedPhoto(id=rid, photo_file_id=item.file_id, caption=caption, reply_markup=kb)
@@ -126,19 +145,27 @@ async def on_inline_query(iq: InlineQuery, ctx: AppContext, owner_id: int, lang:
         cached = await ctx.db.get_media_cache(validated.platform, validated.post_id, DeliveryMode.MEDIA)
         if cached is not None and cached.items:
             items = sorted(cached.items, key=lambda i: i.position)
-            await _answer_inline(
-                iq,
-                [
-                    _cached_inline_result(
-                        items[0],
-                        total=len(items),
-                        url=validated.original_url,
-                        platform=validated.platform,
-                        post_id=validated.post_id,
-                    )
-                ],
-            )
-            return
+            try:
+                await iq.answer(
+                    [
+                        _cached_inline_result(
+                            items[0],
+                            total=len(items),
+                            url=validated.original_url,
+                            platform=validated.platform,
+                            post_id=validated.post_id,
+                        )
+                    ],
+                    cache_time=0,
+                    is_personal=True,
+                )
+                return
+            except TelegramBadRequest as exc:
+                low = exc.message.lower()
+                log_event(log, logging.DEBUG, "cached inline query answer failed", error_type=type(exc).__name__)
+                if "query is too old" in low or "query_id_invalid" in low:
+                    return
+                await ctx.db.delete_media_cache(validated.platform, validated.post_id, DeliveryMode.MEDIA)
 
     if ctx.settings.inline_cache_chat_id is None:
         await _answer_inline(

@@ -18,7 +18,7 @@ import asyncio
 import dataclasses
 import logging
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,7 @@ from app.core.contracts import (
     DeliveryOutcome,
     ExtractionRequest,
     ExtractionResult,
+    ItemKind,
     JobState,
     Platform,
     PostDetails,
@@ -55,6 +56,17 @@ _TIKTOK_429_WINDOW_SECONDS = 15.0
 _TIKTOK_DIRECT_429_THRESHOLD = 2
 _TIKTOK_PROXY_429_THRESHOLD = 5
 _POST_DETAILS_TIMEOUT_SECONDS = 5.0
+_NEGATIVE_CACHE_TTL_SECONDS = 30.0
+_NEGATIVE_CACHE_MAX_ENTRIES = 1024
+_COALESCIBLE_FAILURES = frozenset(
+    {ErrorCode.NOT_FOUND_OR_EXPIRED, ErrorCode.ACCESS_RESTRICTED, ErrorCode.UNSUPPORTED_POST}
+)
+
+
+@dataclasses.dataclass
+class _InFlight:
+    event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    error: BotError | None = None
 
 
 @dataclasses.dataclass
@@ -127,7 +139,8 @@ class JobRunner:
         self._sleep = sleep
         self._tiktok_retry_at = 0.0
         self._tiktok_429_times: deque[float] = deque()
-        self._inflight: dict[tuple[str, str, str, int, bool], asyncio.Event] = {}
+        self._inflight: dict[tuple[str, str, str, int, bool], _InFlight] = {}
+        self._neg_cache: OrderedDict[tuple[str, str], tuple[BotError, float]] = OrderedDict()
         self.consecutive_extraction_failures = 0  # read by the optional alerting monitor
 
     # ------------------------------------------------------------------ public
@@ -310,6 +323,32 @@ class JobRunner:
                     task.cancel()
             await asyncio.gather(wait_ev, wait_cancel, return_exceptions=True)
 
+    def _is_reel_owner_dm(self, job, validated: ValidatedUrl) -> bool:
+        return (
+            job.platform is Platform.INSTAGRAM
+            and validated.post_hint == "reel"
+            and job.owner_id > 0
+            and job.chat_id == job.owner_id
+            and job.owner_id in self.settings.instagram_reel_owner_ids
+        )
+
+    def _get_negative_cache(self, key: tuple[str, str]) -> BotError | None:
+        hit = self._neg_cache.get(key)
+        if hit is None:
+            return None
+        err, expires_at = hit
+        if expires_at > time.monotonic():
+            self._neg_cache.move_to_end(key)
+            return err
+        self._neg_cache.pop(key, None)
+        return None
+
+    def _put_negative_cache(self, key: tuple[str, str], err: BotError) -> None:
+        self._neg_cache[key] = (err, time.monotonic() + _NEGATIVE_CACHE_TTL_SECONDS)
+        self._neg_cache.move_to_end(key)
+        while len(self._neg_cache) > _NEGATIVE_CACHE_MAX_ENTRIES:
+            self._neg_cache.popitem(last=False)
+
     async def _deliver_post(self, handle: JobHandle, validated: ValidatedUrl, workspace: Path, ctx: RunContext) -> None:
         job_id = handle.job.id
         job = await self.db.get_job(job_id) or handle.job
@@ -323,8 +362,18 @@ class JobRunner:
             and validated.post_id
             and validated.post_hint != "story"
         )
+        neg_eligible = (
+            cacheable
+            and validated.post_id is not None
+            and job.parent_job_id is None
+            and not self._is_reel_owner_dm(job, validated)
+        )
+        neg_key = (job.platform.value, validated.post_id) if (neg_eligible and validated.post_id is not None) else None
+        if neg_key is not None and (cached_err := self._get_negative_cache(neg_key)) is not None:
+            raise cached_err
+
         flight_key: tuple[str, str, str, int, bool] | None = None
-        flight_event: asyncio.Event | None = None
+        flight: _InFlight | None = None
         if cacheable and validated.post_id is not None:
             flight_key = (
                 job.platform.value,
@@ -335,15 +384,27 @@ class JobRunner:
             )
             # Single-flight coalescing: avoid duplicate downloads/transcodes when many users send the same viral link.
             while (leader := self._inflight.get(flight_key)) is not None:
-                await self._wait_for_inflight(handle, leader)
+                await self._wait_for_inflight(handle, leader.event)
                 self._raise_if_cancelled(handle)
+                if neg_eligible and leader.error is not None:
+                    raise leader.error
                 if await self._try_deliver_cached(handle, validated, workspace, ctx):
                     return
-            flight_event = asyncio.Event()
-            self._inflight[flight_key] = flight_event
+                if neg_key is not None and (cached_err := self._get_negative_cache(neg_key)) is not None:
+                    raise cached_err
+            flight = _InFlight()
+            self._inflight[flight_key] = flight
 
         try:
-            direct_outcome = await self._extract(handle, validated, workspace, ctx)
+            try:
+                direct_outcome = await self._extract(handle, validated, workspace, ctx)
+            except BotError as err:
+                if neg_key is not None and err.code in _COALESCIBLE_FAILURES:
+                    shared = BotError(err.code, reason=err.reason)
+                    if flight is not None:
+                        flight.error = shared
+                    self._put_negative_cache(neg_key, shared)
+                raise
 
             if direct_outcome is not None:
                 ctx.outcome = direct_outcome
@@ -389,10 +450,10 @@ class JobRunner:
                 items = take_fn(job.id)
             await self._finalize_inline(job, ctx, items, carousel_cached=cached_ok)
         finally:
-            if flight_key is not None and flight_event is not None:
-                if self._inflight.get(flight_key) is flight_event:
+            if flight_key is not None and flight is not None:
+                if self._inflight.get(flight_key) is flight:
                     del self._inflight[flight_key]
-                flight_event.set()
+                flight.event.set()
 
     async def _fill_cached_post_details(
         self, handle: JobHandle, validated: ValidatedUrl, workspace: Path, cached: CachedPost
@@ -486,6 +547,14 @@ class JobRunner:
             or not ctx.resolved_post_id
             or ctx.resolved_post_hint == "story"
             or not items
+        ):
+            return False, items
+        # Never let a user with "Original photo files" overwrite the shared MEDIA cache entry with
+        # document file_ids (which breaks cache hits for default inline-photo users and Inline Mode).
+        if (
+            job.delivery_mode is DeliveryMode.MEDIA
+            and not job.inline_photos
+            and any(i.kind is ItemKind.PHOTO for i in items)
         ):
             return False, items
         details = ctx.result.post_details if ctx.result is not None else ctx.direct_post_details

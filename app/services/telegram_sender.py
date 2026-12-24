@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import sys
 import time
 from collections import OrderedDict
@@ -89,7 +90,7 @@ from app.media.delivery_plan import (
     plan_delivery,
     utf16_length,
 )
-from app.media.probe import HASH_VIDEO_LIMIT
+from app.media.probe import HASH_VIDEO_LIMIT, _jpeg_header
 from app.media.x_screenshot import XScreenshotWorker, capture_x_post
 from app.services.cleanup import WorkspaceManager
 from app.storage.db import CachedMediaItem, CachedPost, CachedScreenshot, Database
@@ -101,6 +102,31 @@ RECENT_FILE_LIMIT = 128
 DELIVERED_CACHE_LIMIT = 64
 # 64 KiB avoids Windows ProactorEventLoop drain stalls; 512 KiB cuts POSIX asyncio.to_thread hops 8x.
 DEFAULT_UPLOAD_CHUNK_BYTES = (64 << 10) if sys.platform == "win32" else (512 << 10)
+_MAX_AUDIO_THUMBNAIL_BYTES = 200_000
+_MAX_AUDIO_THUMBNAIL_EDGE = 320
+_SAFE_AUDIO_FILENAME_RE = re.compile(r"[^A-Za-z0-9 _-]+")
+
+
+def _safe_filename_part(value: str | None) -> str:
+    if not value:
+        return ""
+    return " ".join(_SAFE_AUDIO_FILENAME_RE.sub("", value).split()).strip(" .-_")
+
+
+def _audio_filename(job: JobRecord, soundtrack: Soundtrack, *, requested: bool, is_photo_soundtrack: bool) -> str:
+    if soundtrack.title or soundtrack.performer:
+        performer = _safe_filename_part(soundtrack.performer)
+        title = _safe_filename_part(soundtrack.title)
+        if performer and title:
+            stem = title if performer.casefold() in title.casefold() else f"{performer} - {title}"
+        else:
+            stem = performer or title
+        stem = stem[:64].rstrip(" .-_")
+        if stem:
+            return f"{stem}.mp3"
+        prefix = "tiktok" if (not requested or is_photo_soundtrack) else job.platform.value
+        return f"{prefix}_{job.id[:8]}.mp3"
+    return "tiktok_soundtrack.mp3" if (not requested or is_photo_soundtrack) else f"{job.platform.value}_audio.mp3"
 
 type FileKey = tuple[int, int, SendAs, str | None, str | None]
 
@@ -114,14 +140,25 @@ class SendItem:
     duration: float | None = None
 
 
-def _extract_file_id(message: Message, send_as: SendAs) -> str | None:
+def _extract_media_ref(message: Message, send_as: SendAs) -> tuple[str | None, SendAs]:
     if send_as is SendAs.PHOTO:
         media = max(
             message.photo or (), key=lambda photo: (photo.width * photo.height, photo.file_size or 0), default=None
         )
-    else:
-        media = message.video if send_as is SendAs.VIDEO else message.document
-    return media.file_id if media and media.file_id else None
+        return (media.file_id if media and media.file_id else None), send_as
+    if send_as is SendAs.VIDEO:
+        if message.video and message.video.file_id:
+            return message.video.file_id, SendAs.VIDEO
+        # Telegram converts silent MP4s (e.g. X GIFs and silent IG Reels) into `message.animation`.
+        anim = getattr(message, "animation", None)
+        if anim and anim.file_id:
+            return anim.file_id, SendAs.ANIMATION
+        return None, send_as
+    if send_as is SendAs.ANIMATION:
+        anim = getattr(message, "animation", None)
+        return (anim.file_id if anim and anim.file_id else None), SendAs.ANIMATION
+    media = message.document
+    return (media.file_id if media and media.file_id else None), send_as
 
 
 class FdInputFile(InputFile):
@@ -511,18 +548,21 @@ class TelegramDeliverer:
         captured: list[CachedMediaItem] = []
         for it, msg in zip(ordered, sent, strict=True):
             video = msg.video
-            if video and video.file_id:
-                # Prefer dimensions/duration probed by Telegram on the fetched video.
+            anim = getattr(msg, "animation", None) if not (video and video.file_id) else None
+            media = video if (video and video.file_id) else (anim if (anim and anim.file_id) else None)
+            if media and media.file_id:
+                # Prefer dimensions/duration probed by Telegram on the fetched video/animation.
+                actual_send_as = SendAs.VIDEO.value if media is video else SendAs.ANIMATION.value
                 captured.append(
                     CachedMediaItem(
                         position=it.position,
                         kind=it.kind,
-                        send_as=SendAs.VIDEO.value,
-                        file_id=video.file_id,
-                        width=video.width or it.width,
-                        height=video.height or it.height,
-                        duration_seconds=video.duration or it.duration,
-                        size_bytes=video.file_size or it.size_bytes,
+                        send_as=actual_send_as,
+                        file_id=media.file_id,
+                        width=media.width or it.width,
+                        height=media.height or it.height,
+                        duration_seconds=media.duration or it.duration,
+                        size_bytes=media.file_size or it.size_bytes,
                     )
                 )
         self._remember_delivered(job.id, captured, len(ordered))
@@ -638,6 +678,14 @@ class TelegramDeliverer:
                         height=item.height,
                         duration=round(item.duration) if item.duration else None,
                         supports_streaming=True,
+                        **single,
+                    )
+                elif item.send_as is SendAs.ANIMATION:
+                    msg = await self._bot.send_animation(
+                        animation=item.ref,
+                        width=item.width,
+                        height=item.height,
+                        duration=round(item.duration) if item.duration else None,
                         **single,
                     )
                 elif item.send_as is SendAs.PHOTO:
@@ -780,13 +828,13 @@ class TelegramDeliverer:
             return result
         expires = time.monotonic() + self._s.job_metadata_ttl_hours * 3600
         for key, item, source, message in zip(keys, items, sources, sent, strict=True):
-            fid = _extract_file_id(message, item.send_as)
+            fid, actual_send_as = _extract_media_ref(message, item.send_as)
             if fid:
                 result.cached_items.append(
                     CachedMediaItem(
                         position=item.asset.position,
                         kind=item.asset.kind,
-                        send_as=item.send_as.value,
+                        send_as=actual_send_as.value,
                         file_id=fid,
                         width=item.asset.width,
                         height=item.asset.height,
@@ -796,7 +844,7 @@ class TelegramDeliverer:
                 )
             if isinstance(source, str) or source.read_sha256 is None or source.read_sha256 != key[-1]:
                 continue
-            if fid:
+            if fid and actual_send_as is item.send_as:
                 self._file_ids[key] = (fid, expires)
                 self._file_ids.move_to_end(key)
                 if len(self._file_ids) > RECENT_FILE_LIMIT:
@@ -933,19 +981,57 @@ class TelegramDeliverer:
         await self._record_batch(job, 0, positions, result, acc)
         return self._outcome(acc, 1)
 
+    def _load_audio_thumbnail(
+        self, workspace: Path, path: Path, size_bytes: int, *, job_id: str
+    ) -> BufferedInputFile | None:
+        if not 0 < size_bytes <= _MAX_AUDIO_THUMBNAIL_BYTES:
+            return None
+        try:
+            tfd = self._ws.open_validated(workspace, path, expected_size=size_bytes)
+        except BotError as exc:
+            log_event(log, logging.WARNING, "ignoring invalid audio thumbnail", job_id=job_id, detail=exc.detail)
+            return None
+        try:
+            chunks: list[bytes] = []
+            remaining = size_bytes
+            while remaining > 0:
+                block = os.read(tfd, remaining)
+                if not block:
+                    break
+                chunks.append(block)
+                remaining -= len(block)
+            raw = b"".join(chunks)
+        except OSError:
+            return None
+        finally:
+            os.close(tfd)
+        if len(raw) != size_bytes:
+            return None
+        hdr = _jpeg_header(raw)
+        if hdr is None or hdr[0] > _MAX_AUDIO_THUMBNAIL_EDGE or hdr[1] > _MAX_AUDIO_THUMBNAIL_EDGE:
+            return None
+        return BufferedInputFile(raw, filename="cover.jpg")
+
     async def _upload_audio(
         self, job: JobRecord, soundtrack: Soundtrack, workspace: Path, batch_index: int, positions: list[int]
     ) -> StepResult:
         requested = bool(positions)
         is_photo_soundtrack = job.platform is Platform.TIKTOK and job.delivery_mode is DeliveryMode.MEDIA
-        filename = (
-            "tiktok_soundtrack.mp3" if (not requested or is_photo_soundtrack) else f"{job.platform.value}_audio.mp3"
-        )
+        filename = _audio_filename(job, soundtrack, requested=requested, is_photo_soundtrack=is_photo_soundtrack)
+        default_title = "TikTok soundtrack" if (not requested or is_photo_soundtrack) else "Video audio"
+        title = soundtrack.title or default_title
         caption = original_link_line(job.original_url) if requested and not is_photo_soundtrack else None
         timeout = self._s.upload_timeout_seconds if requested else min(8, self._s.upload_timeout_seconds)
         try:
             if soundtrack.size_bytes > self._s.file_cap_bytes:
                 raise BotError(ErrorCode.FILE_TOO_LARGE)
+            thumbnail = (
+                self._load_audio_thumbnail(
+                    workspace, soundtrack.thumbnail_path, soundtrack.thumbnail_size_bytes, job_id=job.id
+                )
+                if soundtrack.thumbnail_path is not None and soundtrack.thumbnail_size_bytes is not None
+                else None
+            )
             fd = self._ws.open_validated(workspace, soundtrack.local_path, expected_size=soundtrack.size_bytes)
             try:
 
@@ -956,7 +1042,9 @@ class TelegramDeliverer:
                         job.chat_id,
                         FdInputFile(fd, filename, soundtrack.size_bytes),
                         caption=caption,
-                        title="TikTok soundtrack" if (not requested or is_photo_soundtrack) else "Video audio",
+                        title=title,
+                        performer=soundtrack.performer,
+                        thumbnail=thumbnail,
                         duration=round(soundtrack.duration_seconds),
                         reply_parameters=reply,
                         request_timeout=timeout,

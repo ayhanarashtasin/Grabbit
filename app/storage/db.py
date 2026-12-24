@@ -82,7 +82,7 @@ class DeliveryRow:
 class CachedMediaItem:
     position: int
     kind: ItemKind
-    send_as: str  # "photo" | "video" | "document"
+    send_as: str  # "photo" | "video" | "animation" | "document"
     file_id: str
     width: int | None = None
     height: int | None = None

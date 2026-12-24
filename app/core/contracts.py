@@ -186,6 +186,16 @@ def clean_post_description(value: object) -> str:
     return "\n".join(text.splitlines()).strip()
 
 
+def clean_audio_tag(value: object, *, max_len: int = 128) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.encode("utf-8", errors="replace").decode("utf-8")
+    text = " ".join("".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in text).split())
+    if not text:
+        return None
+    return text[:max_len].rstrip() or None
+
+
 class PostManifest(_Model):
     platform: Platform
     post_id: str
@@ -296,6 +306,32 @@ class Soundtrack(_Model):
     local_path: Path
     size_bytes: Annotated[int, Field(gt=0)]
     duration_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)]
+    title: str | None = None
+    performer: str | None = None
+    thumbnail_path: Path | None = None
+    thumbnail_size_bytes: Annotated[int, Field(gt=0)] | None = None
+
+    @field_validator("title", "performer", mode="before")
+    @classmethod
+    def _clean_tag(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("audio tag must be a string")
+        return clean_audio_tag(v)
+
+    @field_validator("thumbnail_path")
+    @classmethod
+    def _thumb_absolute(cls, v: Path | None) -> Path | None:
+        if v is not None and not v.is_absolute():
+            raise ValueError("thumbnail_path must be absolute")
+        return v
+
+    @model_validator(mode="after")
+    def _thumb_pair(self) -> Soundtrack:
+        if (self.thumbnail_path is None) != (self.thumbnail_size_bytes is None):
+            raise ValueError("thumbnail_path and thumbnail_size_bytes must be set together")
+        return self
 
 
 def derive_completeness(

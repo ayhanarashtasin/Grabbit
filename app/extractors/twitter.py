@@ -91,6 +91,8 @@ class TwitterAdapter:
         if self.ctx.fast_api is not None:
             fast = await self.ctx.fast_api.discover_x(tweet_id, _username_of(request.extraction_url), deadline)
             if fast is not None:
+                if fast.restricted:
+                    raise BotError(ErrorCode.ACCESS_RESTRICTED, "post is private or restricted", reason="login_wall")
                 if fast.not_found:
                     raise BotError(ErrorCode.NOT_FOUND_OR_EXPIRED, "post not found")
                 if fast.text_only and not fast.items:

@@ -134,6 +134,9 @@ class Discovered:
     use_cookies: bool = False
     hint: str | None = None
     soundtrack_urls: tuple[str, ...] = ()  # optional TikTok music mirrors; worker-only
+    soundtrack_title: str | None = None
+    soundtrack_performer: str | None = None
+    soundtrack_cover_urls: tuple[str, ...] = ()  # optional TikTok coverThumb mirrors; worker-only
     tiktok_download_source: YtFormatSource | None = None
 
 

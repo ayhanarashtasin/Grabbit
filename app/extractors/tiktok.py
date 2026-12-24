@@ -48,11 +48,22 @@ from app.extractors.base import (
     map_downloads,
     try_direct_gallerydl,
 )
-from app.extractors.direct_download import DirectDownloadUnavailable, DirectTarget, FileTooLargeDirect
-from app.extractors.fast_api import TIKTOK_REFERER, TIKTOK_USER_AGENT, tiktok_post_details, tiktok_soundtrack_urls
+from app.extractors.direct_download import (
+    DirectDownloadUnavailable,
+    DirectMediaDownloader,
+    DirectTarget,
+    FileTooLargeDirect,
+)
+from app.extractors.fast_api import (
+    TIKTOK_REFERER,
+    TIKTOK_USER_AGENT,
+    TikTokSoundtrackMeta,
+    tiktok_post_details,
+    tiktok_soundtrack_meta,
+)
 from app.logging_setup import log_event
 from app.media.prepare import prepare_soundtrack
-from app.media.probe import AudioProbeInfo, ProbeInfo, probe_audio_file, probe_video_and_audio
+from app.media.probe import AudioProbeInfo, ProbeInfo, _jpeg_header, probe_audio_file, probe_video_and_audio
 from app.media.quality import select_format
 from app.media.tiktok_audio import audio_cannot_be_better, copy_better_tiktok_audio_with_probe
 from app.services.cleanup import WorkspaceManager
@@ -68,6 +79,10 @@ _ALTERNATE_HEAD_BYTES = 256 << 10
 _ALTERNATE_HEAD_SECONDS = 5.0
 # TikTok's playable streams carry HE-AAC audio of up to ~97 kbps; an alternate above this beats all of them.
 _ALTERNATE_LIKELY_BETTER_BPS = 110_000
+# Telegram Bot API limits for sendAudio thumbnails: JPEG <= 200 kB, <= 320x320.
+_MAX_SOUNDTRACK_THUMB_BYTES = 200_000
+_MAX_SOUNDTRACK_THUMB_EDGE = 320
+_SOUNDTRACK_THUMB_TIMEOUT = 4.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -159,6 +174,9 @@ class TikTokAdapter:
                 direct_telegram_ok=True,  # TikTok photo CDN (p16/p19) verified HTTP 200/206 without Referer/Cookie
                 hint="photo",
                 soundtrack_urls=fast.soundtrack_urls,
+                soundtrack_title=fast.soundtrack_title,
+                soundtrack_performer=fast.soundtrack_performer,
+                soundtrack_cover_urls=fast.soundtrack_cover_urls,
             )
 
         try:
@@ -288,6 +306,11 @@ class TikTokAdapter:
             raw_num = dump.files[0].get("num")
             if type(raw_num) is int and raw_num == 0:
                 download_nums[0] = raw_num
+        soundtrack = (
+            tiktok_soundtrack_meta(directory.get("music"))
+            if manifest.is_verified_single_photo
+            else TikTokSoundtrackMeta()
+        )
         return Discovered(
             manifest,
             "gallerydl",
@@ -296,7 +319,10 @@ class TikTokAdapter:
             urls={i.num - 1: (i.url, i.extension) for i in items if i.url},
             direct_telegram_ok=all_direct_photos,
             hint="photo",
-            soundtrack_urls=tiktok_soundtrack_urls(directory.get("music")) if manifest.is_verified_single_photo else (),
+            soundtrack_urls=soundtrack.urls,
+            soundtrack_title=soundtrack.title,
+            soundtrack_performer=soundtrack.performer,
+            soundtrack_cover_urls=soundtrack.cover_urls,
         )
 
     # ------------------------------------------------------------------ fetch
@@ -340,11 +366,60 @@ class TikTokAdapter:
                 files = await downloader.download_many([target], workspace, deadline, max_file_bytes=max_bytes)
             except (DirectDownloadUnavailable, FileTooLargeDirect):
                 continue
-            return await prepare_soundtrack(
+            track = await prepare_soundtrack(
                 files[0], deadline, max_bytes=max_bytes, min_free_bytes=self.ctx.min_free_bytes,
                 runner=self.ctx.runner or SubprocessRunner(),
             )  # fmt: skip
+            if track is None:
+                return None
+            used = await asyncio.to_thread(WorkspaceManager.tree_size, workspace)
+            thumb_path, thumb_size = await self._fetch_soundtrack_thumbnail(
+                downloader, found.soundtrack_cover_urls, workspace, deadline, remaining_bytes=max_bytes - used
+            )
+            return track.model_copy(
+                update={
+                    "title": found.soundtrack_title,
+                    "performer": found.soundtrack_performer,
+                    "thumbnail_path": thumb_path,
+                    "thumbnail_size_bytes": thumb_size,
+                }
+            )
         return None
+
+    @staticmethod
+    async def _fetch_soundtrack_thumbnail(
+        downloader: DirectMediaDownloader,
+        cover_urls: tuple[str, ...],
+        workspace: Path,
+        deadline: Deadline,
+        *,
+        remaining_bytes: int,
+    ) -> tuple[Path | None, int | None]:
+        """Best-effort fetch of TikTok's 100x100 JPEG cover art; never fails the soundtrack."""
+        max_thumb = min(_MAX_SOUNDTRACK_THUMB_BYTES, remaining_bytes)
+        if not cover_urls or max_thumb <= 0 or deadline.remaining() < 1.0:
+            return None, None
+        dest = workspace / "soundtrack_thumb.jpg"
+        headers = {"Referer": TIKTOK_REFERER, "User-Agent": TIKTOK_USER_AGENT}
+        budget = Deadline(min(_SOUNDTRACK_THUMB_TIMEOUT, deadline.remaining()))
+        for url in cover_urls:
+            if budget.expired():
+                break
+            try:
+                files = await downloader.download_many(
+                    [DirectTarget(0, url, dest, headers)], workspace, budget, max_file_bytes=max_thumb
+                )
+                raw = await asyncio.to_thread(files[0].read_bytes)
+            except (BotError, DirectDownloadUnavailable, FileTooLargeDirect, OSError, TimeoutError):
+                with contextlib.suppress(OSError):
+                    dest.unlink(missing_ok=True)
+                continue
+            hdr = _jpeg_header(raw) if 0 < len(raw) <= _MAX_SOUNDTRACK_THUMB_BYTES else None
+            if hdr is not None and hdr[0] <= _MAX_SOUNDTRACK_THUMB_EDGE and hdr[1] <= _MAX_SOUNDTRACK_THUMB_EDGE:
+                return files[0].resolve(), len(raw)
+            with contextlib.suppress(OSError):
+                dest.unlink(missing_ok=True)
+        return None, None
 
     async def _fetch_fast_tiktok(
         self, request: ExtractionRequest, found: Discovered, workspace: Path, deadline: Deadline

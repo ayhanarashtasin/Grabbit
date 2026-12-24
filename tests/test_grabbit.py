@@ -167,7 +167,9 @@ def test_plain_text_message_design_system() -> None:
     assert "caption image" in messages.error_text(
         BotError(ErrorCode.NOT_FOUND_OR_EXPIRED, reason="caption_unavailable")
     )
-    assert "sign-in" in messages.error_text(BotError(ErrorCode.AUTH_REQUIRED, reason="reel_login"))
+    assert messages.error_text(BotError(ErrorCode.AUTH_REQUIRED, reason="reel_login")) == (
+        "🔒 I can only grab publicly accessible posts."
+    )
 
 
 def test_delivery_plan_details_quotes_links_and_mixed_albums(tmp_path: Path) -> None:
@@ -2353,7 +2355,8 @@ async def test_open_validated_and_capture_x_post_block_symlinks_and_fifos(
     # Happy path: nested regular file opens cleanly and reads exact bytes.
     fd = ws_mgr.open_validated(ws, media, expected_size=10)
     try:
-        assert os.pread(fd, 10, 0) == b"0123456789"
+        data = os.pread(fd, 10, 0) if hasattr(os, "pread") else os.read(fd, 10)
+        assert data == b"0123456789"
     finally:
         os.close(fd)
 
@@ -2853,3 +2856,1071 @@ async def test_inline_mode_auth_query_staging_cache_and_carousel(tmp_path: Path)
     assert bot.edited_messages[-1]["inline_message_id"] == "inl_fail"
     assert "couldn't find that post" in bot.edited_messages[-1]["text"].lower()
     assert j_fail.id not in targets
+
+
+async def test_x_nsfw_vxtwitter_discovery_captions_and_egress(tmp_path: Path) -> None:
+    import uuid
+
+    from app.core.deadline import Deadline
+    from app.extractors.base import ExtractionContext
+    from app.extractors.fast_api import FastApiClient, parse_syndication, parse_vxtwitter
+    from app.extractors.gallerydl_runner import GalleryDlRunner
+    from app.extractors.twitter import TwitterAdapter
+    from app.extractors.ytdlp_runner import YtDlpRunner
+    from app.media.x_screenshot import _fetch_sensitive_caption, _public_sensitive_caption_vx
+    from app.services.egress_proxy import DEFAULT_ALLOWED_SUFFIXES
+    from app.services.subprocess_runner import ProcessResult
+
+    assert "vxtwitter.com" in DEFAULT_ALLOWED_SUFFIXES
+
+    # 1. parse_syndication must NEVER misclassify an empty NSFW TweetTombstone or withheld tombstone as deleted.
+    assert parse_syndication({"__typename": "TweetTombstone", "tombstone": {}}, "12345") is None
+    assert (
+        parse_syndication(
+            {"__typename": "TweetTombstone", "tombstone": {"text": {"text": "This Post was withheld."}}},
+            "12345",
+        )
+        is None
+    )
+
+    # 2. parse_vxtwitter parses NSFW photo/video/gif, upgrades pbs photos to name=orig, ignores QRT media,
+    #    and rejects retweets, mismatched tweetIDs, HLS URLs, and HTML/non-dict payloads.
+    vx_nsfw = {
+        "tweetID": "1575199173472927762",
+        "user_screen_name": "Rizdraws",
+        "text": "sensitive post caption",
+        "possibly_sensitive": True,
+        "hasMedia": True,
+        "retweet": None,
+        "retweetURL": None,
+        "qrt": {
+            "tweetID": "9999999999999999999",
+            "media_extended": [{"type": "image", "url": "https://pbs.twimg.com/media/quoted.jpg"}],
+        },
+        "media_extended": [
+            {
+                "type": "image",
+                "url": "https://pbs.twimg.com/media/FeWrKrMaYAELAxK.jpg",
+                "size": {"width": 1536, "height": 1920},
+                "duration_millis": None,
+            },
+            {
+                "type": "gif",
+                "url": "https://video.twimg.com/tweet_video/Fdw7SzOXwAQQ-fA.mp4",
+                "size": {"width": 498, "height": 276},
+                "duration_millis": 0,
+            },
+            {
+                "type": "video",
+                "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/a.mp4",
+                "size": {"width": 720, "height": 1280},
+                "duration_millis": 12500,
+            },
+        ],
+    }
+    parsed = parse_vxtwitter(vx_nsfw, "1575199173472927762")
+    assert parsed is not None and not parsed.text_only and len(parsed.items) == 3
+    assert parsed.items[0].kind is ItemKind.PHOTO
+    assert parsed.items[0].url == "https://pbs.twimg.com/media/FeWrKrMaYAELAxK.jpg?name=orig"
+    assert parsed.items[1].kind is ItemKind.VIDEO and parsed.items[1].duration is None
+    assert parsed.items[2].kind is ItemKind.VIDEO and parsed.items[2].duration == 12.5
+    assert parse_vxtwitter(vx_nsfw, "9999999999999999999") is None
+    assert parse_vxtwitter({**vx_nsfw, "retweet": True}, "1575199173472927762") is None
+    assert parse_vxtwitter({**vx_nsfw, "retweetURL": "https://x.com/a/status/1"}, "1575199173472927762") is None
+    assert parse_vxtwitter("<!DOCTYPE html>", "1575199173472927762") is None
+    assert (
+        parse_vxtwitter(
+            {**vx_nsfw, "media_extended": [{"type": "video", "url": "https://video.twimg.com/a.m3u8"}]},
+            "1575199173472927762",
+        )
+        is None
+    )
+    assert parse_vxtwitter({**vx_nsfw, "media_extended": [], "hasMedia": True}, "1575199173472927762") is None
+    vx_text = parse_vxtwitter({**vx_nsfw, "media_extended": [], "hasMedia": False}, "1575199173472927762")
+    assert vx_text is not None and vx_text.text_only is True
+
+    # 3. FastApiClient.discover_x: FxTwitter false 404 or slow stall on NSFW -> VxTwitter succeeds.
+    fc = FastApiClient()
+
+    async def _fx_404_vx_ok(url: str, deadline: Deadline):
+        if "fxtwitter" in url:
+            return 404, None
+        if "vxtwitter" in url:
+            return 200, vx_nsfw
+        return 403, None
+
+    fc._get_json = _fx_404_vx_ok  # type: ignore[method-assign]
+    res = await fc.discover_x("1575199173472927762", "Rizdraws", Deadline(5), hedge_delay=0.01)
+    assert res is not None and len(res.items) == 3
+
+    async def _fx_slow_vx_fast(url: str, deadline: Deadline):
+        if "fxtwitter" in url:
+            await asyncio.sleep(0.5)
+            return 0, None
+        if "vxtwitter" in url:
+            return 200, vx_nsfw
+        return 403, None
+
+    fc._get_json = _fx_slow_vx_fast  # type: ignore[method-assign]
+    res_hedge = await fc.discover_x("1575199173472927762", "Rizdraws", Deadline(5), hedge_delay=0.01)
+    assert res_hedge is not None and len(res_hedge.items) == 3
+
+    # 4. FxTwitter 401 (private tweet) -> FastXResult.restricted -> TwitterAdapter raises ACCESS_RESTRICTED.
+    async def _fx_401_private(url: str, deadline: Deadline):
+        if "fxtwitter" in url:
+            return 401, None
+        return 0, None
+
+    fc._get_json = _fx_401_private  # type: ignore[method-assign]
+    res_priv = await fc.discover_x("1575199173472927762", "priv", Deadline(5), hedge_delay=0.01)
+    assert res_priv is not None and res_priv.restricted is True
+
+    class _NoopRunner:
+        async def run(self, *args: Any, **kwargs: Any) -> ProcessResult:
+            raise AssertionError("subprocess should not be called when FastApiClient returns restricted=True")
+
+    runner = _NoopRunner()
+    ctx = ExtractionContext(
+        ytdlp=YtDlpRunner(runner, in_process=False),  # type: ignore[arg-type]
+        gallerydl=GalleryDlRunner(runner),  # type: ignore[arg-type]
+        fast_api=fc,
+    )
+    tw = TwitterAdapter(ctx)
+    req = ExtractionRequest(
+        job_id=uuid.uuid4(),
+        owner_id=1,
+        chat_id=1,
+        origin_message_id=1,
+        original_url="https://x.com/priv/status/1575199173472927762",
+        extraction_url="https://x.com/priv/status/1575199173472927762",
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+    )
+    with pytest.raises(BotError) as priv_err:
+        await tw.discover(req, tmp_path, Deadline(5))
+    assert priv_err.value.code is ErrorCode.ACCESS_RESTRICTED
+
+    # 5. NSFW text-only (FxTwitter 404, VxTwitter text_only) returns text_only; deleted (Fx 404, Vx HTML, Syn 403)
+    #    returns None for gallery-dl fallback rather than guessing.
+    async def _nsfw_text_only(url: str, deadline: Deadline):
+        if "fxtwitter" in url:
+            return 404, None
+        if "vxtwitter" in url:
+            return 200, {**vx_nsfw, "media_extended": [], "hasMedia": False}
+        return 403, None
+
+    fc._get_json = _nsfw_text_only  # type: ignore[method-assign]
+    res_to = await fc.discover_x("1575199173472927762", "Rizdraws", Deadline(5), hedge_delay=0.01)
+    assert res_to is not None and res_to.text_only is True
+
+    async def _deleted_all_fail(url: str, deadline: Deadline):
+        if "fxtwitter" in url:
+            return 404, None
+        if "vxtwitter" in url:
+            return 0, None  # non-JSON HTML from VxTwitter
+        return 403, None
+
+    fc._get_json = _deleted_all_fail  # type: ignore[method-assign]
+    assert await fc.discover_x("1575199173472927762", "i", Deadline(5), hedge_delay=0.01) is None
+
+    # 6. X sensitive caption rendering falls back to VxTwitter when FxTwitter fails or returns non-JSON HTML.
+    assert _public_sensitive_caption_vx(vx_nsfw, "1575199173472927762") == ("Rizdraws", "sensitive post caption")
+    assert _public_sensitive_caption_vx({**vx_nsfw, "possibly_sensitive": False}, "1575199173472927762") is None
+    assert _public_sensitive_caption_vx({**vx_nsfw, "text": "   "}, "1575199173472927762") is None
+
+    async def _fake_caption_fetch(url: str, *, headers: dict[str, str] | None = None):
+        assert headers and "User-Agent" in headers
+        if "fxtwitter" in url:
+            return b"<html>bad gateway</html>", "text/html", {}
+        if "vxtwitter" in url:
+            return json.dumps(vx_nsfw).encode("utf-8"), "application/json", {}
+        return None
+
+    cap = await _fetch_sensitive_caption("1575199173472927762", _fake_caption_fetch, hedge_delay=0.01)
+    assert cap == ("Rizdraws", "sensitive post caption")
+
+
+async def test_silent_video_animation_caching_and_inline_delivery(tmp_path: Path) -> None:
+    import uuid
+
+    from app.bot import inline
+    from app.extractors.base import DirectUrlItem
+    from app.media.delivery_plan import chunk
+    from tests.fakes import FakeSentMessage, _FakeMediaObj
+
+    # 1. chunk() keeps every animation as a solo 1-item batch (Telegram sendMediaGroup forbids animations).
+    mixed_items = [
+        CachedMediaItem(position=0, kind=ItemKind.PHOTO, send_as=SendAs.PHOTO.value, file_id="p0"),
+        CachedMediaItem(position=1, kind=ItemKind.VIDEO, send_as=SendAs.ANIMATION.value, file_id="a1"),
+        CachedMediaItem(position=2, kind=ItemKind.VIDEO, send_as=SendAs.ANIMATION.value, file_id="a2"),
+        CachedMediaItem(position=3, kind=ItemKind.PHOTO, send_as=SendAs.PHOTO.value, file_id="p3"),
+    ]
+    assert [[i.file_id for i in b] for b in chunk(mixed_items)] == [["p0"], ["a1"], ["a2"], ["p3"]]
+
+    # 2. Bot that mimics Telegram converting silent MP4s sent via send_video into message.animation.
+    class _AnimBot(FakeBot):
+        async def send_video(
+            self, *, chat_id: int, video: Any, caption: str | None = None, **kwargs: Any
+        ) -> FakeSentMessage:
+            mid = self._id()
+            await self._drain(video)
+            self.sent_videos.append({"chat_id": chat_id, "video": video, "caption": caption, **kwargs})
+            return FakeSentMessage(message_id=mid, video=None, animation=_FakeMediaObj(file_id=f"fid_anim_{mid}"))
+
+    db = MemoryDatabase()
+    settings = Settings(
+        _env_file=None,
+        work_dir=tmp_path / "jobs",
+        data_dir=tmp_path / "data",
+        media_cache_ttl_seconds=3600,
+        inline_cache_chat_id=-100888,
+        x_screenshot_warm=False,
+    )
+    bot = _AnimBot()
+    ws = WorkspaceManager(settings.work_dir)
+    targets: dict[str, inline.InlineTarget] = {}
+    deliverer = TelegramDeliverer(bot, db, settings, ws, inline_targets=targets)  # type: ignore[arg-type]
+
+    # 2a. Direct-URL send of a silent X GIF captures animation file_id with send_as="animation".
+    j_direct = db.new_job_record(
+        job_id="1" * 32,
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=10,
+        original_url="https://x.com/Rizdraws/status/1575199173472927762",
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    assert await db.reserve_job(j_direct, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    out_direct = await deliverer.deliver_direct_urls(
+        j_direct,
+        [
+            DirectUrlItem(
+                position=0,
+                kind=ItemKind.VIDEO,
+                url="https://video.twimg.com/tweet_video/Fdw7SzOXwAQQ-fA.mp4",
+                width=498,
+                height=276,
+            )
+        ],
+    )
+    assert out_direct is not None and out_direct.confirmed_positions == [0]
+    direct_cached = deliverer.take_confirmed_cache_items(j_direct.id)
+    assert direct_cached is not None and len(direct_cached) == 1
+    assert direct_cached[0].send_as == SendAs.ANIMATION.value
+    assert direct_cached[0].file_id.startswith("fid_anim_")
+
+    # 2b. Uncached Inline Mode job for a silent MP4 stages via send_video -> captures animation -> edits inline
+    #     placeholder with InputMediaAnimation -> stores in media_cache -> cached resend uses send_animation.
+    extractor = FakeVideoExtractor()
+    notifier = TelegramNotifier(bot, db, inline_targets=targets)  # type: ignore[arg-type]
+    runner = JobRunner(
+        settings=settings, db=db, extractor=extractor, deliverer=deliverer, notifier=notifier, workspaces=ws  # type: ignore[arg-type]
+    )
+    gif_url = "https://x.com/Rizdraws/status/1575199173472927762"
+    v_gif = validate_url(gif_url)
+    j_inl = db.new_job_record(
+        job_id="2" * 32,
+        owner_id=42,
+        chat_id=-100888,
+        origin_message_id=0,
+        original_url=gif_url,
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        request_key="inline:inl_gif",
+    )
+    targets[j_inl.id] = inline.InlineTarget(inline_message_id="inl_gif", post_id=v_gif.post_id)
+    assert await db.reserve_job(j_inl, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(
+        JobHandle(
+            job=j_inl,
+            request=ExtractionRequest(
+                job_id=uuid.UUID(j_inl.id),
+                owner_id=42,
+                chat_id=-100888,
+                origin_message_id=0,
+                original_url=gif_url,
+                extraction_url=v_gif.extraction_url,
+                platform=Platform.X,
+                delivery_mode=DeliveryMode.MEDIA,
+            ),
+            validated=v_gif,
+        )
+    )
+    done_job = await db.get_job(j_inl.id)
+    assert done_job is not None and done_job.state is JobState.COMPLETED
+    assert bot.edited_media[-1]["inline_message_id"] == "inl_gif"
+    assert bot.edited_media[-1]["media"].type == "animation"
+    # Verify self._file_ids did NOT store an animation file_id under SendAs.VIDEO.
+    assert not any(key[2] is SendAs.VIDEO for key in deliverer._file_ids)
+
+    cached = await db.get_media_cache(Platform.X, "1575199173472927762", DeliveryMode.MEDIA)
+    assert cached is not None and cached.items[0].send_as == SendAs.ANIMATION.value
+
+    # Cached DM delivery sends via send_animation (not send_video).
+    j_dm = db.new_job_record(
+        job_id="3" * 32,
+        owner_id=43,
+        chat_id=43,
+        origin_message_id=20,
+        original_url=gif_url,
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+    )
+    assert await db.reserve_job(j_dm, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    out_cached = await deliverer.deliver_cached(j_dm, cached)
+    assert out_cached is not None and out_cached.confirmed_positions == [0]
+    assert len(bot.sent_animations) == 1
+    assert bot.sent_animations[0]["animation"] == cached.items[0].file_id
+
+    # Cached inline query returns InlineQueryResultCachedMpeg4Gif.
+    queue = JobQueue(db, max_queue_size=10, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    ctx = AppContext(
+        settings=settings, db=db, queue=queue, notifier=notifier, rate_limiter=RateLimiter(6, 80)  # type: ignore[arg-type]
+    )
+
+    class _DummyIQ:
+        def __init__(self, query: str) -> None:
+            self.query = query
+            self.calls: list[list[Any]] = []
+
+        async def answer(self, results: list[Any], **kwargs: Any) -> bool:
+            self.calls.append(results)
+            return True
+
+    iq = _DummyIQ(gif_url)
+    await inline.on_inline_query(iq, ctx, owner_id=42)  # type: ignore[arg-type]
+    assert iq.calls[0][0].type == "mpeg4_gif"
+    assert iq.calls[0][0].mpeg4_file_id == cached.items[0].file_id
+
+
+async def test_cache_isolation_stale_inline_eviction_validation_and_rate_limit(tmp_path: Path) -> None:
+    import hashlib
+    import uuid
+
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import AnswerInlineQuery
+
+    from app.bot import inline
+    from app.core.contracts import ExtractionResult
+    from app.core.deadline import Deadline
+
+    # 1. URL validator accepts 39-char Instagram private post shortcodes and legacy Twitter /statuses/ URLs.
+    long_ig = validate_url("https://www.instagram.com/p/" + ("A" * 39) + "/")
+    assert long_ig.platform is Platform.INSTAGRAM and long_ig.post_id == "A" * 39
+    legacy_x = validate_url("https://twitter.com/jack/statuses/1234567890")
+    assert legacy_x.platform is Platform.X and legacy_x.extraction_url == "https://x.com/jack/status/1234567890"
+
+    # 2. inline_photos=False photo download in MEDIA mode must NOT poison media_cache with send_as="document".
+    class _PhotoExtractor(FakeVideoExtractor):
+        async def discover(self, request: ExtractionRequest, workspace: Path, deadline: Deadline) -> PostManifest:
+            return PostManifest(
+                platform=Platform.X,
+                post_id="7777777777",
+                post_type=PostType.PHOTO,
+                access=Access.PERMITTED_PUBLIC,
+                expected_count=1,
+                count_verified=True,
+                items=[ItemDescriptor(source_item_id="p1", position=0, kind=ItemKind.PHOTO, width=800, height=600)],
+            )
+
+        async def fetch(
+            self, request: ExtractionRequest, manifest: PostManifest, workspace: Path, deadline: Deadline
+        ) -> ExtractionResult:
+            out = (workspace / "img.jpg").resolve()
+            data = b"\xff\xd8\xff\xe0" + b"0" * 512
+            out.write_bytes(data)
+            return ExtractionResult(
+                expected_count=1,
+                completeness="complete",
+                assets=[
+                    MediaAsset(
+                        position=0,
+                        source_item_id="p1",
+                        kind=ItemKind.PHOTO,
+                        mime_type="image/jpeg",
+                        local_path=out,
+                        size_bytes=len(data),
+                        sha256=hashlib.sha256(data).hexdigest(),
+                        width=800,
+                        height=600,
+                    )
+                ],
+            )
+
+    db = MemoryDatabase()
+    settings = Settings(
+        _env_file=None,
+        work_dir=tmp_path / "jobs",
+        data_dir=tmp_path / "data",
+        media_cache_ttl_seconds=3600,
+        inline_cache_chat_id=-100888,
+        x_screenshot_warm=False,
+    )
+    bot = FakeBot()
+    ws = WorkspaceManager(settings.work_dir)
+    deliverer = TelegramDeliverer(bot, db, settings, ws)  # type: ignore[arg-type]
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+    runner = JobRunner(
+        settings=settings, db=db, extractor=_PhotoExtractor(), deliverer=deliverer, notifier=notifier, workspaces=ws  # type: ignore[arg-type]
+    )
+    photo_url = "https://x.com/u/status/7777777777"
+    v_photo = validate_url(photo_url)
+
+    # First user with inline_photos=False downloads -> sent as document, does NOT write document to MEDIA cache.
+    j_doc = db.new_job_record(
+        job_id="4" * 32,
+        owner_id=10,
+        chat_id=10,
+        origin_message_id=1,
+        original_url=photo_url,
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        inline_photos=False,
+    )
+    assert await db.reserve_job(j_doc, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(
+        JobHandle(
+            job=j_doc,
+            request=ExtractionRequest(
+                job_id=uuid.UUID(j_doc.id),
+                owner_id=10,
+                chat_id=10,
+                origin_message_id=1,
+                original_url=photo_url,
+                extraction_url=v_photo.extraction_url,
+                platform=Platform.X,
+                delivery_mode=DeliveryMode.MEDIA,
+            ),
+            validated=v_photo,
+        )
+    )
+    assert len(bot.sent_documents) == 1
+    assert await db.get_media_cache(Platform.X, "7777777777", DeliveryMode.MEDIA) is None
+
+    # Default inline_photos=True user downloads -> cached as send_as="photo"; second inline_photos=False user
+    # skips cache without overwriting the valid photo entry.
+    j_img = db.new_job_record(
+        job_id="5" * 32,
+        owner_id=11,
+        chat_id=11,
+        origin_message_id=2,
+        original_url=photo_url,
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        inline_photos=True,
+    )
+    assert await db.reserve_job(j_img, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(
+        JobHandle(
+            job=j_img,
+            request=ExtractionRequest(
+                job_id=uuid.UUID(j_img.id),
+                owner_id=11,
+                chat_id=11,
+                origin_message_id=2,
+                original_url=photo_url,
+                extraction_url=v_photo.extraction_url,
+                platform=Platform.X,
+                delivery_mode=DeliveryMode.MEDIA,
+            ),
+            validated=v_photo,
+        )
+    )
+    cached_photo = await db.get_media_cache(Platform.X, "7777777777", DeliveryMode.MEDIA)
+    assert cached_photo is not None and cached_photo.items[0].send_as == SendAs.PHOTO.value
+
+    j_doc2 = db.new_job_record(
+        job_id="6" * 32,
+        owner_id=10,
+        chat_id=10,
+        origin_message_id=3,
+        original_url=photo_url,
+        platform=Platform.X,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        inline_photos=False,
+    )
+    assert await db.reserve_job(j_doc2, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+    await runner.run(
+        JobHandle(
+            job=j_doc2,
+            request=ExtractionRequest(
+                job_id=uuid.UUID(j_doc2.id),
+                owner_id=10,
+                chat_id=10,
+                origin_message_id=3,
+                original_url=photo_url,
+                extraction_url=v_photo.extraction_url,
+                platform=Platform.X,
+                delivery_mode=DeliveryMode.MEDIA,
+            ),
+            validated=v_photo,
+        )
+    )
+    still_photo = await db.get_media_cache(Platform.X, "7777777777", DeliveryMode.MEDIA)
+    assert still_photo is not None and still_photo.items[0].send_as == SendAs.PHOTO.value
+
+    # 3. Stale cached file_id in on_inline_query evicts cache and falls back to placeholder; expired query keeps cache.
+    queue = JobQueue(db, max_queue_size=10, max_active_per_user=1, max_concurrent=1)  # type: ignore[arg-type]
+    rl = RateLimiter(per_minute=2, per_day=2)
+    ctx = AppContext(settings=settings, db=db, queue=queue, notifier=notifier, rate_limiter=rl)  # type: ignore[arg-type]
+
+    class _FailingIQ:
+        def __init__(self, query: str, first_err: str) -> None:
+            self.query = query
+            self._err = first_err
+            self.calls: list[list[Any]] = []
+
+        async def answer(self, results: list[Any], **kwargs: Any) -> bool:
+            if not self.calls and self._err:
+                self.calls.append(results)
+                raise TelegramBadRequest(
+                    method=AnswerInlineQuery(inline_query_id="q", results=[]), message=self._err
+                )
+            self.calls.append(results)
+            return True
+
+    iq_old = _FailingIQ(photo_url, "Bad Request: query is too old and response timeout expired")
+    await inline.on_inline_query(iq_old, ctx, owner_id=42)  # type: ignore[arg-type]
+    assert len(iq_old.calls) == 1
+    assert await db.get_media_cache(Platform.X, "7777777777", DeliveryMode.MEDIA) is not None
+
+    iq_stale = _FailingIQ(photo_url, "Bad Request: wrong file identifier/HTTP URL specified")
+    await inline.on_inline_query(iq_stale, ctx, owner_id=42)  # type: ignore[arg-type]
+    assert len(iq_stale.calls) == 2
+    assert iq_stale.calls[1][0].id.startswith(inline.INLINE_GRAB_PREFIX)
+    assert await db.get_media_cache(Platform.X, "7777777777", DeliveryMode.MEDIA) is None
+
+    # 4. Private-chat invalid URLs, /audio invalid URL, all-invalid batches, and >20-link batches charge 0 tokens.
+    dm_bad = _DummyMessage(user_id=99, message_id=1, text="https://example.com/nope")
+    with pytest.raises(BotError):
+        await handlers.on_text(dm_bad, ctx, owner_id=99)  # type: ignore[arg-type]
+    dm_bad_audio = _DummyMessage(user_id=99, message_id=2, text="/audio https://example.com/nope")
+    with pytest.raises(BotError):
+        await handlers.cmd_audio(dm_bad_audio, ctx, owner_id=99)  # type: ignore[arg-type]
+    dm_all_bad = _DummyMessage(user_id=99, message_id=3, text="https://example.com/1 https://example.com/2")
+    await handlers.on_text(dm_all_bad, ctx, owner_id=99)  # type: ignore[arg-type]
+    assert "No supported links" in dm_all_bad.answers[-1][0]
+    dm_too_many = _DummyMessage(
+        user_id=99,
+        message_id=4,
+        text=" ".join(f"https://x.com/u/status/{100000 + i}" for i in range(MAX_BATCH_LINKS + 1)),
+    )
+    await handlers.on_text(dm_too_many, ctx, owner_id=99)  # type: ignore[arg-type]
+    assert dm_too_many.answers[-1][0] == messages.BATCH_TOO_LARGE
+    # All 4 rejected messages charged 0 tokens, so a 2-link mixed batch (1 valid + 1 invalid) still succeeds
+    # and consumes only 1 of the 2 daily tokens!
+    dm_mixed = _DummyMessage(user_id=99, message_id=5, text="https://x.com/u/status/123456 https://example.com/nope")
+    await handlers.on_text(dm_mixed, ctx, owner_id=99)  # type: ignore[arg-type]
+    assert "Queued 1 of 2 links." in dm_mixed.answers[-1][0]
+    assert rl.check(99)[0] is True  # 2nd token still available!
+    assert rl.check(99)[0] is False  # now daily cap (2) is exhausted.
+
+
+async def test_failure_coalescing_vxtwitter_backoff_and_unresolved_short_links(tmp_path: Path) -> None:
+    import uuid
+
+    from app.core.deadline import Deadline
+    from app.extractors.fast_api import FastApiClient
+    from app.extractors.resolver import ShortLinkResolver
+
+    # 1. Single-flight deterministic failure coalescing + 30s negative cache (owner reel DM bypasses; transient skips).
+    reel_cookie = tmp_path / "reel.txt"
+    reel_cookie.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    db = MemoryDatabase()
+    settings = Settings(
+        _env_file=None,
+        work_dir=tmp_path / "jobs",
+        data_dir=tmp_path / "data",
+        media_cache_ttl_seconds=3600,
+        allowed_user_ids=[900],
+        instagram_reel_cookies_file=reel_cookie,
+        retry_max_attempts=0,
+        x_screenshot_warm=False,
+    )
+    bot = FakeBot()
+    ws = WorkspaceManager(settings.work_dir)
+    deliverer = TelegramDeliverer(bot, db, settings, ws)  # type: ignore[arg-type]
+    notifier = TelegramNotifier(bot, db)  # type: ignore[arg-type]
+
+    class _RestrictedReelExtractor(FakeVideoExtractor):
+        async def discover(self, request: ExtractionRequest, workspace: Path, deadline: Deadline) -> PostManifest:
+            self.calls += 1
+            await asyncio.sleep(0.05)
+            if request.owner_id == 900:
+                return await super().discover(request, workspace, deadline)
+            raise BotError(ErrorCode.ACCESS_RESTRICTED, "login required", reason="login_wall")
+
+    ex = _RestrictedReelExtractor()
+    runner = JobRunner(
+        settings=settings, db=db, extractor=ex, deliverer=deliverer, notifier=notifier, workspaces=ws  # type: ignore[arg-type]
+    )
+    v_reel = validate_url("https://www.instagram.com/reel/reel_abc123/")
+
+    async def _run_user(uid: int) -> tuple[JobState, str | None]:
+        jid = uuid.uuid4()
+        job = db.new_job_record(
+            job_id=jid.hex,
+            owner_id=uid,
+            chat_id=uid,
+            origin_message_id=uid,
+            original_url=v_reel.original_url,
+            platform=v_reel.platform,
+            delivery_mode=DeliveryMode.MEDIA,
+            ttl_hours=24,
+        )
+        await db.reserve_job(job, max_active_per_user=None)
+        req = ExtractionRequest(
+            job_id=jid,
+            owner_id=uid,
+            chat_id=uid,
+            origin_message_id=uid,
+            original_url=v_reel.original_url,
+            extraction_url=v_reel.extraction_url,
+            platform=v_reel.platform,
+            post_hint=v_reel.post_hint,
+            delivery_mode=DeliveryMode.MEDIA,
+        )
+        await runner.run(JobHandle(job, req, v_reel))
+        fin = await db.get_job(job.id)
+        assert fin is not None
+        return fin.state, fin.error_code
+
+    # 20 concurrent public users fail with ONLY 1 upstream call (no 20x serial thundering herd).
+    results = await asyncio.gather(*(_run_user(u) for u in range(1, 21)))
+    assert all(st is JobState.FAILED and code == ErrorCode.ACCESS_RESTRICTED.value for st, code in results)
+    assert ex.calls == 1
+
+    # 21st public user immediately hits negative cache (still only 1 upstream call).
+    st21, code21 = await _run_user(21)
+    assert st21 is JobState.FAILED and code21 == ErrorCode.ACCESS_RESTRICTED.value
+    assert ex.calls == 1
+
+    # Allowlisted reel owner DM bypasses the public negative cache and succeeds.
+    st_owner, _ = await _run_user(900)
+    assert st_owner is JobState.COMPLETED
+    assert ex.calls == 3  # +1 for _RestrictedReelExtractor.discover +1 for super().discover
+
+    # Transient RATE_LIMITED failures are NEVER negatively cached.
+    class _RateLimitedExtractor(FakeVideoExtractor):
+        async def discover(self, request: ExtractionRequest, workspace: Path, deadline: Deadline) -> PostManifest:
+            self.calls += 1
+            raise BotError(ErrorCode.RATE_LIMITED, "429", reason="http_429")
+
+    ex_rl = _RateLimitedExtractor()
+    runner_rl = JobRunner(
+        settings=settings, db=db, extractor=ex_rl, deliverer=deliverer, notifier=notifier, workspaces=ws  # type: ignore[arg-type]
+    )
+    v_x = validate_url("https://x.com/u/status/5555555555")
+    for uid in (501, 502):
+        jid = uuid.uuid4()
+        job = db.new_job_record(
+            job_id=jid.hex,
+            owner_id=uid,
+            chat_id=uid,
+            origin_message_id=uid,
+            original_url=v_x.original_url,
+            platform=Platform.X,
+            delivery_mode=DeliveryMode.MEDIA,
+            ttl_hours=24,
+        )
+        await db.reserve_job(job, max_active_per_user=None)
+        req = ExtractionRequest(
+            job_id=jid,
+            owner_id=uid,
+            chat_id=uid,
+            origin_message_id=uid,
+            original_url=v_x.original_url,
+            extraction_url=v_x.extraction_url,
+            platform=Platform.X,
+            delivery_mode=DeliveryMode.MEDIA,
+        )
+        await runner_rl.run(JobHandle(job, req, v_x))
+    assert ex_rl.calls == 2
+
+    # 2. FastApiClient VxTwitter 429 cooldown + Syndication 403 backoff.
+    now = [1000.0]
+    fc = FastApiClient(clock=lambda: now[0])
+    seen_hosts: list[str] = []
+
+    async def _fake_backoff_json(url: str, deadline: Deadline):
+        if "fxtwitter" in url:
+            seen_hosts.append("fx")
+            return 404, None
+        if "vxtwitter" in url:
+            seen_hosts.append("vx")
+            return 429, None
+        seen_hosts.append("syn")
+        return 403, None
+
+    fc._get_json = _fake_backoff_json  # type: ignore[method-assign]
+    assert await fc.discover_x("123456", "u", Deadline(5), hedge_delay=0.01) is None
+    assert seen_hosts == ["fx", "vx", "syn"]
+    # Second call: vx is in 60s cooldown (skipped!), syn gets 2nd consecutive 403 -> enters 300s backoff.
+    seen_hosts.clear()
+    assert await fc.discover_x("123456", "u", Deadline(5), hedge_delay=0.01) is None
+    assert seen_hosts == ["fx", "syn"]
+    # Third call: BOTH vx and syn skipped while in cooldown.
+    seen_hosts.clear()
+    assert await fc.discover_x("123456", "u", Deadline(5), hedge_delay=0.01) is None
+    assert seen_hosts == ["fx"]
+    # Advance clock past vx cooldown (61s): vx is tried again, syn still skipped (<300s).
+    now[0] += 61.0
+    seen_hosts.clear()
+    assert await fc.discover_x("123456", "u", Deadline(5), hedge_delay=0.01) is None
+    assert seen_hosts == ["fx", "vx"]
+
+    # 3. Expired short link redirecting to a non-post page reports UNSUPPORTED_POST / unresolved (never INVALID_URL),
+    #    while an off-platform redirect still raises INVALID_URL.
+    resolver = ShortLinkResolver()
+    target_loc = ["https://www.tiktok.com/?_r=1"]
+
+    async def _fake_hop(_url: str, _dl: Deadline) -> str:
+        return target_loc[0]
+
+    resolver._hop = _fake_hop  # type: ignore[method-assign]
+    with pytest.raises(BotError) as unres_err:
+        await resolver.resolve(validate_url("https://vm.tiktok.com/ZTR45GpSF/"), Deadline(5))
+    assert unres_err.value.code is ErrorCode.UNSUPPORTED_POST and unres_err.value.reason == "unresolved"
+
+    target_loc[0] = "https://evil.example/video/123456"
+    with pytest.raises(BotError) as evil_err:
+        await resolver.resolve(validate_url("https://vm.tiktok.com/ZTR45GpSF/"), Deadline(5))
+    assert evil_err.value.code is ErrorCode.INVALID_URL
+
+
+async def test_tiktok_soundtrack_metadata_and_thumbnail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import uuid
+
+    from pydantic import ValidationError
+
+    from app.core.contracts import (
+        Access,
+        Completeness,
+        ExtractionRequest,
+        ItemDescriptor,
+        ItemKind,
+        PostManifest,
+        PostType,
+        Soundtrack,
+    )
+    from app.core.deadline import Deadline
+    from app.extractors.base import Discovered, ExtractionContext
+    from app.extractors.direct_download import DirectDownloadUnavailable
+    from app.extractors.fast_api import parse_tiktok_rehydration, tiktok_soundtrack_meta
+    from app.extractors.tiktok import TikTokAdapter
+    from app.media.probe import AudioProbeInfo
+
+    def _minimal_jpeg(width: int, height: int) -> bytes:
+        seg = (
+            bytes([8])
+            + height.to_bytes(2, "big")
+            + width.to_bytes(2, "big")
+            + bytes([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1])
+        )
+        return b"\xff\xd8\xff\xc0" + (len(seg) + 2).to_bytes(2, "big") + seg + b"\xff\xd9"
+
+    # 1. tiktok_soundtrack_meta + parse_tiktok_rehydration sanitize tags and drop unsafe cover URLs.
+    meta = tiktok_soundtrack_meta(
+        {
+            "playUrl": "https://v77.tiktokcdn.com/audio.mp3",
+            "title": "original sound\n\x00  -   mix",
+            "authorName": "  DJ Amplitude\t",
+            "coverThumb": ["http://insecure.example/c.jpg", "https://p16.tiktokcdn.com/thumb.jpg"],
+        }
+    )
+    assert meta.urls == ("https://v77.tiktokcdn.com/audio.mp3",)
+    assert meta.title == "original sound - mix"
+    assert meta.performer == "DJ Amplitude"
+    assert meta.cover_urls == ("https://p16.tiktokcdn.com/thumb.jpg",)
+
+    rehydration = {
+        "__DEFAULT_SCOPE__": {
+            "webapp.video-detail": {
+                "statusCode": 0,
+                "itemInfo": {
+                    "itemStruct": {
+                        "id": "7698816214335835425",
+                        "imagePost": {
+                            "images": [
+                                {"imageURL": {"urlList": ["https://p16.tiktokcdn.com/slide.jpeg"]}, "imageWidth": 1080, "imageHeight": 1440}
+                            ]
+                        },
+                        "music": {
+                            "playUrl": "https://v77.tiktokcdn.com/audio.mp3",
+                            "title": "original sound",
+                            "authorName": "DJ Amplitude",
+                            "coverThumb": "https://p16.tiktokcdn.com/thumb.jpg",
+                        },
+                    }
+                },
+            }
+        }
+    }
+    parsed = parse_tiktok_rehydration(rehydration, "7698816214335835425")
+    assert parsed is not None
+    assert parsed.soundtrack_title == "original sound"
+    assert parsed.soundtrack_performer == "DJ Amplitude"
+    assert parsed.soundtrack_cover_urls == ("https://p16.tiktokcdn.com/thumb.jpg",)
+
+    # 2. Soundtrack contract validates tags, absolute thumbnail path, paired size, and JSON round-trip.
+    mp3_file = (tmp_path / "ok.mp3").resolve()
+    mp3_file.write_bytes(b"ID3" + b"\x00" * 64)
+    thumb_file = (tmp_path / "ok.jpg").resolve()
+    thumb_bytes = _minimal_jpeg(100, 100)
+    thumb_file.write_bytes(thumb_bytes)
+
+    roundtrip = Soundtrack.model_validate(
+        Soundtrack(
+            local_path=mp3_file,
+            size_bytes=mp3_file.stat().st_size,
+            duration_seconds=26.4,
+            title="original sound\r\n",
+            performer="  ag ☽  ",
+            thumbnail_path=thumb_file,
+            thumbnail_size_bytes=len(thumb_bytes),
+        ).model_dump(mode="json")
+    )
+    assert roundtrip.title == "original sound"
+    assert roundtrip.performer == "ag ☽"
+    assert roundtrip.thumbnail_path == thumb_file
+    assert roundtrip.thumbnail_size_bytes == len(thumb_bytes)
+
+    with pytest.raises(ValidationError):
+        Soundtrack(local_path=mp3_file, size_bytes=67, duration_seconds=10.0, thumbnail_path=thumb_file)
+    with pytest.raises(ValidationError):
+        Soundtrack(
+            local_path=mp3_file,
+            size_bytes=67,
+            duration_seconds=10.0,
+            thumbnail_path=Path("relative.jpg"),
+            thumbnail_size_bytes=10,
+        )
+
+    # 3. TikTokAdapter.fetch_soundtrack() attaches title/performer/validated JPEG thumbnail and survives bad covers.
+    cover_payload = [thumb_bytes]
+    cover_fail = [False]
+
+    class _FakeDownloader:
+        async def download_many(self, targets: Any, workspace: Path, deadline: Any, *, max_file_bytes: int | None = None):
+            out: dict[int, Path] = {}
+            for t in targets:
+                if "thumb" in t.url:
+                    if cover_fail[0]:
+                        raise DirectDownloadUnavailable("cover 404")
+                    t.dest.write_bytes(cover_payload[0])
+                else:
+                    t.dest.write_bytes(b"ID3" + b"\x00" * 128)
+                out[t.key] = t.dest
+            return out
+
+    async def _fake_probe_audio(_source: Path, **_kwargs: Any) -> AudioProbeInfo:
+        return AudioProbeInfo(format_name="mp3", codec="mp3", duration_seconds=26.36)
+
+    monkeypatch.setattr("app.media.prepare.probe_audio_file", _fake_probe_audio)
+
+    async def _run_adapter(job_hex: str, title: str, performer: str, cover_url: str) -> tuple[Soundtrack, Path]:
+        ws_mgr = WorkspaceManager(tmp_path / "work")
+        ws = ws_mgr.create(job_hex)
+        manifest = PostManifest(
+            platform=Platform.TIKTOK,
+            post_id="7698816214335835425",
+            post_type=PostType.PHOTO,
+            access=Access.PERMITTED_PUBLIC,
+            expected_count=1,
+            count_verified=True,
+            items=[ItemDescriptor(source_item_id="p1", position=0, kind=ItemKind.PHOTO)],
+        )
+        adapter = TikTokAdapter(
+            ExtractionContext(ytdlp=None, gallerydl=None, downloader=_FakeDownloader())  # type: ignore[arg-type]
+        )
+        req = ExtractionRequest(
+            job_id=uuid.UUID(job_hex),
+            owner_id=1,
+            chat_id=1,
+            origin_message_id=1,
+            original_url="https://vt.tiktok.com/ZSpSGkQ8k/",
+            extraction_url="https://www.tiktok.com/@darla1909/photo/7698816214335835425",
+            platform=Platform.TIKTOK,
+            delivery_mode=DeliveryMode.MEDIA,
+            post_hint="photo",
+        )
+        adapter.cache.put(
+            req.job_id,
+            Discovered(
+                manifest=manifest,
+                source="fast_tiktok",
+                soundtrack_urls=("https://v77.tiktokcdn.com/audio.mp3",),
+                soundtrack_title=title,
+                soundtrack_performer=performer,
+                soundtrack_cover_urls=(cover_url,),
+            ),
+        )
+        track = await adapter.fetch_soundtrack(req, ws, Deadline(10), max_bytes=10_000_000)
+        assert track is not None
+        return track, ws
+
+    track_ok, ws_ok = await _run_adapter("a" * 32, "original sound", "DJ Amplitude", "https://p16.tiktokcdn.com/thumb.jpg")
+    assert track_ok.title == "original sound"
+    assert track_ok.performer == "DJ Amplitude"
+    assert track_ok.thumbnail_path == (ws_ok / "soundtrack_thumb.jpg").resolve()
+    assert track_ok.thumbnail_size_bytes == len(thumb_bytes)
+
+    # Oversized (> 320px) JPEG cover is rejected and cleaned up, without failing the soundtrack.
+    cover_payload[0] = _minimal_jpeg(720, 720)
+    track_big, ws_big = await _run_adapter("b" * 32, "Wolves", "Selena Gomez", "https://p16.tiktokcdn.com/thumb.jpg")
+    assert track_big.title == "Wolves"
+    assert track_big.performer == "Selena Gomez"
+    assert track_big.thumbnail_path is None and track_big.thumbnail_size_bytes is None
+    assert not (ws_big / "soundtrack_thumb.jpg").exists()
+
+    # Non-JPEG / failed cover download also falls back cleanly to thumbnail=None.
+    cover_fail[0] = True
+    track_err, _ = await _run_adapter("c" * 32, "original sound", "Ry", "https://p16.tiktokcdn.com/thumb.jpg")
+    assert track_err.performer == "Ry"
+    assert track_err.thumbnail_path is None
+
+    # 4. TelegramDeliverer.deliver_audio forwards title, performer, unique filename, and validated JPEG thumbnail,
+    #    and ignores an out-of-workspace thumbnail path without reading it or failing delivery.
+    db = MemoryDatabase()
+    settings = Settings(_env_file=None, work_dir=tmp_path / "work", data_dir=tmp_path / "data")
+    bot = FakeBot()
+    ws_mgr = WorkspaceManager(settings.work_dir)
+    deliverer = TelegramDeliverer(bot, db, settings, ws_mgr)  # type: ignore[arg-type]
+
+    job_ok = db.new_job_record(
+        job_id="a" * 32,
+        owner_id=1,
+        chat_id=1,
+        origin_message_id=10,
+        original_url="https://vt.tiktok.com/ZSpSGkQ8k/",
+        platform=Platform.TIKTOK,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        audio_only=True,
+        parent_job_id="0" * 32,
+    )
+    await db.reserve_job(job_ok, max_active_per_user=None)
+    out_ok = await deliverer.deliver_audio(job_ok, track_ok, ws_ok)
+    assert out_ok.completeness is Completeness.COMPLETE
+    sent_ok = bot.sent_audios[-1]
+    assert sent_ok["title"] == "original sound"
+    assert sent_ok["performer"] == "DJ Amplitude"
+    assert sent_ok["audio"].filename == "DJ Amplitude - original sound.mp3"
+    assert sent_ok["thumbnail"] is not None
+    assert sent_ok["thumbnail"].data == thumb_bytes
+
+    # Out-of-workspace thumbnail + purely non-ASCII title/performer: thumbnail ignored safely, unique fallback filename.
+    outside_secret = (tmp_path / "secret.jpg").resolve()
+    outside_secret.write_bytes(thumb_bytes)
+    ws_nonascii = ws_mgr.create("d" * 32)
+    mp3_na = (ws_nonascii / "soundtrack.mp3").resolve()
+    mp3_na.write_bytes(b"ID3" + b"\x00" * 64)
+    track_na = Soundtrack(
+        local_path=mp3_na,
+        size_bytes=mp3_na.stat().st_size,
+        duration_seconds=30.0,
+        title="オリジナル楽曲",
+        performer="米津玄師",
+        thumbnail_path=outside_secret,
+        thumbnail_size_bytes=len(thumb_bytes),
+    )
+    job_na = db.new_job_record(
+        job_id="d" * 32,
+        owner_id=1,
+        chat_id=1,
+        origin_message_id=11,
+        original_url="https://vt.tiktok.com/ZSsm7tWha/",
+        platform=Platform.TIKTOK,
+        delivery_mode=DeliveryMode.MEDIA,
+        ttl_hours=24,
+        audio_only=True,
+        parent_job_id="1" * 32,
+    )
+    await db.reserve_job(job_na, max_active_per_user=None)
+    out_na = await deliverer.deliver_audio(job_na, track_na, ws_nonascii)
+    assert out_na.completeness is Completeness.COMPLETE
+    sent_na = bot.sent_audios[-1]
+    assert sent_na["title"] == "オリジナル楽曲"
+    assert sent_na["performer"] == "米津玄師"
+    assert sent_na["audio"].filename == f"tiktok_{job_na.id[:8]}.mp3"
+    assert sent_na["thumbnail"] is None
+
+
+async def test_instagram_restricted_reel_reports_public_only_access_restricted(tmp_path: Path) -> None:
+    import json
+    import uuid
+
+    from app.bot import i18n
+    from app.core.contracts import ExtractionRequest
+    from app.core.deadline import Deadline
+    from app.extractors.base import ExtractionContext
+    from app.extractors.fast_api import parse_instagram_html
+    from app.extractors.instagram import InstagramAdapter
+
+    # 1. Age-restricted PolarisErrorRoot raises ACCESS_RESTRICTED immediately; null 404 props stay None.
+    age_html = (
+        '<script type="application/json" data-sjs>'
+        + json.dumps(
+            {
+                "props": {
+                    "page_logging": {"name": "httpErrorPage", "params": {}},
+                    "failure_reason": "MA",
+                    "restricted_age": 18,
+                    "page_type": "MEDIA",
+                }
+            }
+        )
+        + "</script>"
+    )
+    with pytest.raises(BotError) as age_err:
+        parse_instagram_html(age_html, "DWzOnxej3XE")
+    assert age_err.value.code is ErrorCode.ACCESS_RESTRICTED and age_err.value.reason == "login_wall"
+    assert messages.error_text(age_err.value) == "🔒 I can only grab publicly accessible posts."
+
+    not_found_html = (
+        '<script type="application/json" data-sjs>'
+        + json.dumps(
+            {
+                "props": {
+                    "page_logging": {"name": "httpErrorPage", "params": {}},
+                    "failure_reason": None,
+                    "restricted_age": None,
+                    "page_type": "MEDIA",
+                }
+            }
+        )
+        + "</script>"
+    )
+    assert parse_instagram_html(not_found_html, "AAAAAAAAAAA") is None
+
+    # 2. Non-owner Reel hitting yt-dlp AUTH_REQUIRED maps to ACCESS_RESTRICTED (localized + lock emoji).
+    class _AuthFailYtDlp:
+        async def discover(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise BotError(ErrorCode.AUTH_REQUIRED, "login required")
+
+    adapter = InstagramAdapter(
+        ExtractionContext(ytdlp=_AuthFailYtDlp(), gallerydl=None)  # type: ignore[arg-type]
+    )
+    req = ExtractionRequest(
+        job_id=uuid.uuid4(),
+        owner_id=42,
+        chat_id=42,
+        origin_message_id=1,
+        original_url="https://www.instagram.com/reel/DWzOnxej3XE/",
+        extraction_url="https://www.instagram.com/reel/DWzOnxej3XE/",
+        platform=Platform.INSTAGRAM,
+        delivery_mode=DeliveryMode.MEDIA,
+        post_hint="reel",
+    )
+    with pytest.raises(BotError) as reel_err:
+        await adapter.discover(req, tmp_path, Deadline(10))
+    assert reel_err.value.code is ErrorCode.ACCESS_RESTRICTED and reel_err.value.reason == "login_wall"
+    assert messages.error_text(reel_err.value) == "🔒 I can only grab publicly accessible posts."
+    assert messages.error_text(reel_err.value, lang="es") == i18n.t("es", "err_access_restricted")

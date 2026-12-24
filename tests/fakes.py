@@ -434,6 +434,7 @@ class _FakeMediaObj:
 class FakeSentMessage:
     message_id: int
     video: _FakeMediaObj | None = None
+    animation: _FakeMediaObj | None = None
     photo: list[_FakeMediaObj] | None = None
     document: _FakeMediaObj | None = None
     audio: _FakeMediaObj | None = None
@@ -450,6 +451,7 @@ class FakeBot:
         self.edited_media: list[dict[str, Any]] = []
         self.deleted_messages: list[tuple[int, int]] = []
         self.sent_videos: list[dict[str, Any]] = []
+        self.sent_animations: list[dict[str, Any]] = []
         self.sent_photos: list[dict[str, Any]] = []
         self.sent_documents: list[dict[str, Any]] = []
         self.sent_audios: list[dict[str, Any]] = []
@@ -492,6 +494,14 @@ class FakeBot:
         await self._drain(video)
         self.sent_videos.append({"chat_id": chat_id, "video": video, "caption": caption, **kwargs})
         return FakeSentMessage(message_id=mid, video=_FakeMediaObj(file_id=f"fid_vid_{mid}"))
+
+    async def send_animation(
+        self, *, chat_id: int, animation: Any, caption: str | None = None, **kwargs: Any
+    ) -> FakeSentMessage:
+        mid = self._id()
+        await self._drain(animation)
+        self.sent_animations.append({"chat_id": chat_id, "animation": animation, "caption": caption, **kwargs})
+        return FakeSentMessage(message_id=mid, animation=_FakeMediaObj(file_id=f"fid_anim_{mid}"))
 
     async def send_photo(
         self, chat_id: int, photo: Any, *, caption: str | None = None, **kwargs: Any

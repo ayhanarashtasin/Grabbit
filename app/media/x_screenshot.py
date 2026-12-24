@@ -286,6 +286,78 @@ def _public_sensitive_caption(payload: object, post_id: str) -> tuple[str, str] 
     return (handle, text) if verified and verified.items else None
 
 
+def _public_sensitive_caption_vx(payload: object, post_id: str) -> tuple[str, str] | None:
+    from app.extractors.fast_api import parse_vxtwitter
+
+    if not isinstance(payload, dict) or payload.get("possibly_sensitive") is not True:
+        return None
+    if payload.get("withheld") or payload.get("withheld_in_countries"):
+        return None
+    handle, text = payload.get("user_screen_name"), payload.get("text")
+    if not isinstance(handle, str) or not _USERNAME.fullmatch(handle):
+        return None
+    if not isinstance(text, str) or len(text) > _MAX_CAPTION_CHARS or not text.strip():
+        return None
+    verified = parse_vxtwitter(payload, post_id)
+    return (handle, text) if verified and verified.items else None
+
+
+def _decode_json(resource: _Resource | None) -> object | None:
+    if resource is None:
+        return None
+    try:
+        return json.loads(resource[0])
+    except ValueError:
+        return None
+
+
+async def _fetch_sensitive_caption(
+    post_id: str,
+    fetch: Callable[..., Awaitable[_Resource | None]],
+    *,
+    hedge_delay: float = 0.5,
+) -> tuple[str, str] | None:
+    """Fetch a public sensitive post's caption, trying FxTwitter first and hedging with VxTwitter."""
+    from app.extractors.fast_api import DEFAULT_USER_AGENT, FXTWITTER_BASE, VXTWITTER_BASE
+
+    headers = {"Accept": "application/json", "User-Agent": DEFAULT_USER_AGENT}
+    fx_task: asyncio.Task[_Resource | None] = asyncio.create_task(
+        fetch(f"{FXTWITTER_BASE}/i/status/{post_id}", headers=headers)
+    )
+    vx_task: asyncio.Task[_Resource | None] | None = None
+    try:
+        done, _ = await asyncio.wait({fx_task}, timeout=max(0.0, hedge_delay))
+        if fx_task in done:
+            caption = _public_sensitive_caption(_decode_json(fx_task.result()), post_id)
+            if caption is not None:
+                return caption
+            vx_res = await fetch(f"{VXTWITTER_BASE}/i/status/{post_id}", headers=headers)
+            return _public_sensitive_caption_vx(_decode_json(vx_res), post_id)
+
+        vx_task = asyncio.create_task(fetch(f"{VXTWITTER_BASE}/i/status/{post_id}", headers=headers))
+        pending: set[asyncio.Task[_Resource | None]] = {fx_task, vx_task}
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                payload = _decode_json(task.result())
+                caption = (
+                    _public_sensitive_caption(payload, post_id)
+                    if task is fx_task
+                    else _public_sensitive_caption_vx(payload, post_id)
+                )
+                if caption is not None:
+                    return caption
+        return None
+    finally:
+        for task in (fx_task, vx_task):
+            if task is not None and not task.done():
+                task.cancel()
+        for task in (fx_task, vx_task):
+            if task is not None:
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+
+
 async def _render_caption(browser: Browser, output: Path, handle: str, text: str) -> bool:
     page = await browser.new_page(viewport=_VIEWPORT, offline=True, java_script_enabled=False, accept_downloads=False)
     try:
@@ -382,12 +454,8 @@ async def _render(
                             prefetched[url] = prefetch.create_task(fetch_script(url))
             return resource
 
-        # Fetch the embed, its entry scripts, and the syndication JSON concurrently while the browser gets ready.
+        # Fetch the embed and its entry scripts concurrently while the browser gets ready.
         prefetched[embed_url] = prefetch.create_task(fetch_embed())
-        from app.extractors.fast_api import syndication_token
-
-        data_url = f"https://{_DATA_HOST}{_DATA_PATH}?id={post_id}&lang=en&token={syndication_token(post_id)}"
-        prefetched_data: asyncio.Task[_Resource | None] = prefetch.create_task(fetch(data_url))
 
         async def respond(route: Route) -> None:
             request = route.request
@@ -396,10 +464,6 @@ async def _render(
                     pending = prefetched.get(request.url)
                     if pending is not None:
                         resource = await pending
-                    elif request.resource_type in {"xhr", "fetch"}:
-                        resource = await prefetched_data
-                        if resource is None:
-                            resource = await fetch(request.url)
                     elif request.resource_type == "script":
                         resource = await fetch_script(request.url)
                     else:
@@ -442,11 +506,8 @@ async def _render(
                 if username is not None:
                     await article.wait_for(state="visible")
             if username is None:
-                from app.extractors.fast_api import FXTWITTER_BASE
-
                 # The public media lookup is separate from the embed and never runs in the browser.
-                resource = await fetch(f"{FXTWITTER_BASE}/i/status/{post_id}", headers={"Accept": "application/json"})
-                caption = _public_sensitive_caption(json.loads(resource[0]), post_id) if resource else None
+                caption = await _fetch_sensitive_caption(post_id, fetch)
                 return await _render_caption(browser, output, *caption) if caption else False
             if not await article.get_by_text(f"@{username}", exact=True).first.is_visible():
                 return False
@@ -471,7 +532,6 @@ async def _render(
             await page.screenshot(path=output, clip=clip, full_page=True, scale="css", timeout=4000)
             return True
         finally:
-            prefetched_data.cancel()
             for pending in prefetched.values():
                 pending.cancel()
             if page is not None:

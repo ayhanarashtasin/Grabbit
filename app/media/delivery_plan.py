@@ -47,6 +47,7 @@ class CaptionLink:
 
 class SendAs(StrEnum):
     VIDEO = "video"
+    ANIMATION = "animation"
     PHOTO = "photo"
     DOCUMENT = "document"
 
@@ -293,12 +294,15 @@ def _album_family(send_as: str) -> str:
 
 
 def chunk[T: _HasSendType](items: Sequence[T]) -> list[tuple[T, ...]]:
-    """Split contiguous runs of compatible album types into batches of at most ten."""
-    return [
-        batch
-        for _, run in groupby(items, key=lambda item: _album_family(item.send_as))
-        for batch in batched(run, GROUP_MAX)
-    ]
+    """Split contiguous runs of compatible album types into batches of at most ten.
+
+    Telegram's `sendMediaGroup` does not accept animations, so each animation stays a single-item batch.
+    """
+    out: list[tuple[T, ...]] = []
+    for family, run in groupby(items, key=lambda item: _album_family(item.send_as)):
+        size = 1 if family == SendAs.ANIMATION else GROUP_MAX
+        out.extend(batched(run, size))
+    return out
 
 
 def plan_delivery(

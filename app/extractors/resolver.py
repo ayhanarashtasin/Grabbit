@@ -95,9 +95,18 @@ class ShortLinkResolver:
         platform = validated.platform
         current = validated.extraction_url
         seen: set[str] = set()
-        for _ in range(self._max + 1):
+        for hop_idx in range(self._max + 1):
             deadline.check()
-            hop = validate_url(current, extra_hosts=self._extra)  # exact host + supported path, every time
+            try:
+                hop = validate_url(current, extra_hosts=self._extra)  # exact host + supported path, every time
+            except BotError as err:
+                if hop_idx > 0 and err.code is ErrorCode.UNSUPPORTED_POST:
+                    raise BotError(
+                        ErrorCode.UNSUPPORTED_POST,
+                        "short link did not resolve to an individual post",
+                        reason="unresolved",
+                    ) from None
+                raise
             if hop.platform is not platform:
                 raise BotError(ErrorCode.INVALID_URL, "redirect left the original platform", reason="platform_mismatch")
             if hop.kind is UrlKind.POST:

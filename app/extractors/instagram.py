@@ -144,7 +144,7 @@ class InstagramAdapter:
                 except BotError as err:
                     gallerydl = self._owner_reel_runner(request)
                     if gallerydl is None and err.code is ErrorCode.AUTH_REQUIRED:
-                        raise BotError(ErrorCode.AUTH_REQUIRED, reason="reel_login") from None
+                        raise BotError(ErrorCode.ACCESS_RESTRICTED, err.detail, reason="login_wall") from None
                     if gallerydl is None or err.code not in {ErrorCode.AUTH_REQUIRED, ErrorCode.ACCESS_RESTRICTED}:
                         raise
                     found = await self._discover_post(
@@ -488,7 +488,7 @@ class InstagramAdapter:
         signed_in = signed_in_runner is not None
         dump = await gallerydl.discover(
             request.extraction_url, workspace, deadline, options=GD_OPTIONS,
-            hint="reel" if signed_in else "post", use_cookies=signed_in, session_supported=True,
+            hint="reel" if signed_in else "post", use_cookies=signed_in, session_supported=signed_in,
         )  # fmt: skip
         directory = dump.directories[0] if dump.directories else {}
         if str(directory.get("post_shortcode") or "") != code:
