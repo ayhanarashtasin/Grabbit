@@ -70,6 +70,17 @@
     th:first-child { text-align: left; }
     tbody th { color: inherit; font-weight: 600; }
     tbody tr:last-child > * { border-bottom: 0; }
+    .username-section { margin-top: .75rem; }
+    .usernames {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+      gap: .5rem; padding: 0; margin: .85rem 0 0; list-style: none;
+    }
+    .usernames li {
+      padding: .5rem .65rem; border: 1px solid var(--border); border-radius: .45rem;
+      overflow-wrap: anywhere;
+    }
+    .username-pages { align-items: center; margin-top: .75rem; }
+    .username-pages span { color: var(--muted); font-size: .9rem; margin-right: .5rem; }
     footer { margin: 1rem 0 2rem; line-height: 1.55; }
     @media (max-width: 43rem) {
       .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -109,6 +120,11 @@
         </table>
       </section>
     </div>
+    <section class="username-section" id="telegram-usernames" aria-labelledby="username-heading">
+      <h2 id="username-heading">Telegram usernames</h2>
+      <p class="period">Last known usernames for Grabbit users, across all dates.</p>
+      $usernames
+    </section>
   </main>
   <footer>
     <p>$tracking Activity is retained for 90 days.</p>

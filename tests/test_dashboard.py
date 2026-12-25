@@ -14,7 +14,7 @@ from app.config import Settings
 from app.core.contracts import Platform
 from app.core.job_queue import JobQueue
 from app.core.rate_limit import RateLimiter
-from app.dashboard import create_app
+from app.dashboard import USERNAME_PAGE_SIZE, create_app
 from app.main import build_dispatcher
 from app.storage.db import ActivityReport, ActivityTotals, Database
 from tests.fakes import FakeBot, MemoryDatabase
@@ -77,6 +77,7 @@ async def test_activity_records_authorized_messages_before_download(monkeypatch:
 
 async def test_dashboard_is_open_and_filters_by_utc_day() -> None:
     db = AsyncMock(spec=Database)
+    db.list_usernames.return_value = []
     db.get_activity.return_value = ActivityReport(
         ActivityTotals(starts=5, start_users=3, links=11, link_users=4),
         {},
@@ -98,5 +99,34 @@ async def test_dashboard_is_open_and_filters_by_utc_day() -> None:
         assert '<th scope="row">X</th><td>3</td><td>8</td>' in html
         window = db.get_activity.await_args.kwargs
         assert window["start"].tzinfo is UTC
-        assert window["start"].hour == 0
-        assert window["end"].date() - window["start"].date() == timedelta(days=29)
+    assert window["start"].hour == 0
+    assert window["end"].date() - window["start"].date() == timedelta(days=29)
+
+
+async def test_dashboard_lists_usernames_and_keeps_date_range_when_paging() -> None:
+    db = AsyncMock(spec=Database)
+    db.get_activity.return_value = ActivityReport(ActivityTotals(), {}, {}, None)
+    usernames = ["a<name>"] + [f"user_{i:03d}" for i in range(USERNAME_PAGE_SIZE)]
+    db.list_usernames.side_effect = [usernames, usernames[-1:]]
+
+    async with TestClient(TestServer(create_app(db))) as client:
+        invalid = await client.get("/?users_page=0")
+        assert invalid.status == 400
+        db.list_usernames.assert_not_awaited()
+
+        response = await client.get("/?days=30")
+        assert response.status == 200
+        assert "WWW-Authenticate" not in response.headers
+        html = await response.text()
+        assert "<li>@a&lt;name&gt;</li>" in html
+        assert "@user_099" not in html
+        assert 'href="?days=30&amp;users_page=2#telegram-usernames">Next</a>' in html
+        db.list_usernames.assert_awaited_once_with(limit=USERNAME_PAGE_SIZE + 1, offset=0)
+
+        response = await client.get("/?days=30&users_page=2")
+        assert response.status == 200
+        html = await response.text()
+        assert "<li>@user_099</li>" in html
+        assert 'href="?days=30&amp;users_page=1#telegram-usernames">Previous</a>' in html
+        assert ">Next</a>" not in html
+        assert db.list_usernames.await_args.kwargs == {"limit": USERNAME_PAGE_SIZE + 1, "offset": USERNAME_PAGE_SIZE}

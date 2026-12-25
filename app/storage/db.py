@@ -350,6 +350,23 @@ class Database:
             banned_users=int(u["banned_users"]) if u else 0,
         )
 
+    async def list_usernames(self, *, limit: int, offset: int) -> list[str]:
+        """List distinct last-known Telegram usernames, excluding channel accounts."""
+        async with self._require_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT MIN(username) AS username
+                FROM users
+                WHERE user_id > 0 AND username <> ''
+                GROUP BY LOWER(username)
+                ORDER BY LOWER(username)
+                LIMIT $1 OFFSET $2
+                """,
+                limit,
+                offset,
+            )
+        return [row["username"] for row in rows]
+
     async def record_activity(
         self,
         *,

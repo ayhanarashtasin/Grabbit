@@ -39,6 +39,7 @@ High-throughput, PostgreSQL-backed Telegram media downloader bot for **TikTok, I
 
 The dashboard shows unique users and total `/start` commands, unique link senders and total supported links,
 an X/Instagram/TikTok breakdown, and a daily chart for today, the last 7 days, or the last 30 days (UTC).
+It also lists saved Telegram usernames across all dates.
 
 1. Start the updated bot so it applies the database migration and begins recording activity.
 2. From the same project directory, run `uv run python -m app.dashboard`.
@@ -46,12 +47,13 @@ an X/Instagram/TikTok breakdown, and a daily chart for today, the last 7 days, o
 
 If the bot is on a VPS, run `ssh -N -L 8091:127.0.0.1:8091 user@your-vps` from your computer, then open the same local
 URL. The dashboard listens only on the machine running it and reads from the bot's PostgreSQL database.
-There is no sign-in; if you publish the dashboard through a tunnel, anyone with the URL can view the counts.
+There is no sign-in; anyone with the dashboard URL can view the counts and usernames.
 
 Activity starts with the migration; older jobs and `/start` commands are not backfilled. The dashboard counts actual
 user messages the bot receives in enabled chats (including captions and `/audio <link>`), even when a supported link
-doesn't result in a download. Channel posts and inline queries aren't included. It shows only aggregate counts and
-keeps activity for 90 days; it does not store submitted URLs or usernames in the activity table.
+doesn't result in a download. Channel posts and inline queries aren't included in the counts. Activity events are
+retained for 90 days and do not store submitted URLs or usernames. The username list reads from the existing user
+records and omits accounts without a saved username and channel accounts.
 
 ---
 

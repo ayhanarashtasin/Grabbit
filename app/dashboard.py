@@ -1,4 +1,4 @@
-"""Read-only web dashboard for aggregate Grabbit activity."""
+"""Read-only web dashboard for Grabbit activity and Telegram usernames."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
+from html import escape
 from pathlib import Path
 from string import Template
 
@@ -21,6 +22,7 @@ from app.storage.db import ActivityReport, ActivityTotals, Database
 log = logging.getLogger(__name__)
 WINDOWS = {"1": "Today", "7": "Last 7 days", "30": "Last 30 days"}
 PLATFORMS = {Platform.X: "X", Platform.INSTAGRAM: "Instagram", Platform.TIKTOK: "TikTok"}
+USERNAME_PAGE_SIZE = 100
 HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
@@ -50,7 +52,34 @@ def _trend(report: ActivityReport, days: list[date]) -> str:
     return f'<ol class="bars">{"".join(bars)}</ol><div class="axis"><span>{days[0]:%d %b}</span>{end_label}</div>'
 
 
-def _render(template: Template, report: ActivityReport, *, first_day: date, window: str) -> str:
+def _username_list(usernames: list[str] | None, *, page: int, window: str) -> str:
+    if usernames is None:
+        return '<p class="empty">Usernames are temporarily unavailable.</p>'
+
+    items = "".join(f"<li>@{escape(username)}</li>" for username in usernames[:USERNAME_PAGE_SIZE])
+    content = f'<ul class="usernames">{items}</ul>' if items else '<p class="empty">No usernames on this page.</p>'
+    links = []
+    if page > 1:
+        links.append(f'<a href="?days={window}&amp;users_page={page - 1}#telegram-usernames">Previous</a>')
+    if len(usernames) > USERNAME_PAGE_SIZE:
+        links.append(f'<a href="?days={window}&amp;users_page={page + 1}#telegram-usernames">Next</a>')
+    if links:
+        content += (
+            f'<nav class="username-pages" aria-label="Username pages">'
+            f'<span>Page {page}</span>{"".join(links)}</nav>'
+        )
+    return content
+
+
+def _render(
+    template: Template,
+    report: ActivityReport,
+    *,
+    first_day: date,
+    window: str,
+    usernames: list[str] | None,
+    username_page: int,
+) -> str:
     days = [first_day + timedelta(days=offset) for offset in range(int(window))]
     date_range = f"{first_day:%d %b %Y}"
     if len(days) > 1:
@@ -80,6 +109,7 @@ def _render(template: Template, report: ActivityReport, *, first_day: date, wind
         trend=_trend(report, days),
         platforms="".join(platforms),
         tracking=tracking,
+        usernames=_username_list(usernames, page=username_page, window=window),
     )
 
 
@@ -98,6 +128,10 @@ def create_app(db: Database) -> web.Application:
         window = request.query.get("days", "7")
         if window not in WINDOWS:
             raise web.HTTPBadRequest(text="Use days=1, 7, or 30.", headers=HEADERS)
+        page = request.query.get("users_page", "1")
+        if not (page.isascii() and page.isdecimal() and len(page) <= 10) or int(page) < 1:
+            raise web.HTTPBadRequest(text="Use a positive integer for users_page.", headers=HEADERS)
+        username_page = int(page)
 
         now = datetime.now(UTC)
         start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=int(window) - 1)
@@ -111,8 +145,25 @@ def create_app(db: Database) -> web.Application:
             raise web.HTTPServiceUnavailable(
                 text="Activity data is temporarily unavailable.", headers=HEADERS
             ) from None
+
+        usernames = None
+        try:
+            async with asyncio.timeout(5.0):
+                usernames = await db.list_usernames(
+                    limit=USERNAME_PAGE_SIZE + 1, offset=(username_page - 1) * USERNAME_PAGE_SIZE
+                )
+        except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+            log_event(log, logging.WARNING, "dashboard username query failed", error_type=type(exc).__name__)
+
         return web.Response(
-            text=_render(template, report, first_day=start.date(), window=window),
+            text=_render(
+                template,
+                report,
+                first_day=start.date(),
+                window=window,
+                usernames=usernames,
+                username_page=username_page,
+            ),
             content_type="text/html",
             headers=HEADERS,
         )
