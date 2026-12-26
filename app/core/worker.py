@@ -56,6 +56,9 @@ _TIKTOK_429_WINDOW_SECONDS = 15.0
 _TIKTOK_DIRECT_429_THRESHOLD = 2
 _TIKTOK_PROXY_429_THRESHOLD = 5
 _POST_DETAILS_TIMEOUT_SECONDS = 5.0
+_INSTAGRAM_DETAILS_TTL_SECONDS = 60.0
+_INSTAGRAM_DETAILS_RETRY_SECONDS = 30.0
+_INSTAGRAM_DETAILS_CACHE_LIMIT = 1024
 _NEGATIVE_CACHE_TTL_SECONDS = 30.0
 _NEGATIVE_CACHE_MAX_ENTRIES = 1024
 _COALESCIBLE_FAILURES = frozenset(
@@ -141,6 +144,8 @@ class JobRunner:
         self._tiktok_429_times: deque[float] = deque()
         self._inflight: dict[tuple[str, str, str, int, bool], _InFlight] = {}
         self._neg_cache: OrderedDict[tuple[str, str], tuple[BotError, float]] = OrderedDict()
+        self._instagram_details: OrderedDict[str, tuple[PostDetails | None, float]] = OrderedDict()
+        self._instagram_details_inflight: dict[str, asyncio.Event] = {}
         self.consecutive_extraction_failures = 0  # read by the optional alerting monitor
 
     # ------------------------------------------------------------------ public
@@ -296,7 +301,9 @@ class JobRunner:
             if ctx.state is JobState.FAILED:
                 code = next(iter(outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED)
                 ctx.error = BotError(code)
-            elif ctx.state is JobState.COMPLETED and cached is not original_cache:
+            elif (
+                ctx.state is JobState.COMPLETED and cached.platform is Platform.TIKTOK and cached is not original_cache
+            ):
                 await self.db.put_media_cache(cached, ttl_seconds=self.settings.media_cache_ttl_seconds)
             return True
         # Unusable file_ids rejected by Telegram: evict and extract fresh before any media has been sent.
@@ -459,40 +466,81 @@ class JobRunner:
     async def _fill_cached_post_details(
         self, handle: JobHandle, validated: ValidatedUrl, workspace: Path, cached: CachedPost
     ) -> CachedPost:
-        """Look up details for older cached posts without downloading their media again."""
+        """Refresh Instagram counts or backfill missing TikTok captions before reusing Telegram media."""
+        if cached.platform is Platform.INSTAGRAM:
+            details = await self._refresh_instagram_details(handle, validated, workspace, cached.post_id)
+            return dataclasses.replace(cached, post_details=details) if details is not None else cached
         if (
-            cached.platform not in {Platform.TIKTOK, Platform.INSTAGRAM}
+            cached.platform is not Platform.TIKTOK
             or (cached.post_details is not None and cached.post_details.description is not None)
-            or (cached.platform is Platform.TIKTOK and time.monotonic() < self._tiktok_retry_at)
+            or time.monotonic() < self._tiktok_retry_at
         ):
             return cached
+        details = await self._discover_cached_post_details(
+            self._resolved_request(handle, validated), workspace, cached.post_id
+        )
+        return dataclasses.replace(cached, post_details=details) if details is not None else cached
+
+    def _remember_instagram_details(self, post_id: str, details: PostDetails | None, ttl: float) -> None:
+        self._instagram_details[post_id] = (details, time.monotonic() + ttl)
+        self._instagram_details.move_to_end(post_id)
+        if len(self._instagram_details) > _INSTAGRAM_DETAILS_CACHE_LIMIT:
+            self._instagram_details.popitem(last=False)
+
+    async def _refresh_instagram_details(
+        self, handle: JobHandle, validated: ValidatedUrl, workspace: Path, post_id: str
+    ) -> PostDetails | None:
+        while (pending := self._instagram_details_inflight.get(post_id)) is not None:
+            await self._wait_for_inflight(handle, pending)
+        previous = self._instagram_details.get(post_id)
+        if previous is not None and previous[1] > time.monotonic():
+            self._instagram_details.move_to_end(post_id)
+            return previous[0]
+
+        pending = asyncio.Event()
+        self._instagram_details_inflight[post_id] = pending
+        try:
+            # Original-mode discovery skips Instagram's CDN probes for Telegram video compatibility.
+            request = self._resolved_request(handle, validated).model_copy(
+                update={"delivery_mode": DeliveryMode.ORIGINAL, "video_cap_bytes": None}
+            )
+            details = await self._discover_cached_post_details(request, workspace, post_id)
+            if details is not None:
+                self._remember_instagram_details(post_id, details, _INSTAGRAM_DETAILS_TTL_SECONDS)
+                return details
+            last_known = previous[0] if previous is not None else None
+            self._remember_instagram_details(post_id, last_known, _INSTAGRAM_DETAILS_RETRY_SECONDS)
+            return last_known
+        finally:
+            del self._instagram_details_inflight[post_id]
+            pending.set()
+
+    async def _discover_cached_post_details(
+        self, request: ExtractionRequest, workspace: Path, post_id: str
+    ) -> PostDetails | None:
         timeout = min(self.settings.extraction_timeout_seconds, _POST_DETAILS_TIMEOUT_SECONDS)
         try:
             async with asyncio.timeout(timeout):
-                manifest = await self.extractor.discover(
-                    self._resolved_request(handle, validated), workspace, Deadline(timeout)
-                )
+                manifest = await self.extractor.discover(request, workspace, Deadline(timeout))
         except BotError as err:
-            if cached.platform is Platform.TIKTOK and err.code is ErrorCode.RATE_LIMITED:
+            if request.platform is Platform.TIKTOK and err.code is ErrorCode.RATE_LIMITED:
                 self._pause_tiktok(err)
-            return cached
+            return None
         except TimeoutError:
-            return cached
+            return None
         except Exception as exc:
             log_event(log, logging.DEBUG, "post details unavailable", error_type=type(exc).__name__)
-            return cached
+            return None
         if (
-            manifest.platform is cached.platform
-            and manifest.post_id == cached.post_id
+            manifest.platform is request.platform
+            and manifest.post_id == post_id
             and manifest.access is Access.PERMITTED_PUBLIC
         ):
-            details = (
-                manifest.post_details
-                if (manifest.post_details is not None and manifest.post_details.description is not None)
-                else PostDetails(description="")
-            )
-            return dataclasses.replace(cached, post_details=details)
-        return cached
+            details = manifest.post_details
+            if request.platform is Platform.TIKTOK and (details is None or details.description is None):
+                return PostDetails(description="")
+            return details
+        return None
 
     async def _deliver_audio(
         self, handle: JobHandle, validated: ValidatedUrl, workspace: Path, ctx: RunContext
@@ -560,8 +608,14 @@ class JobRunner:
             return False, items
         details = ctx.result.post_details if ctx.result is not None else ctx.direct_post_details
         if details is None and job.platform in {Platform.TIKTOK, Platform.INSTAGRAM}:
-            # Mark details as checked so cache hits in PostView.DETAIL never re-run discover().
+            # Record that the extractor checked this post and didn't find a caption.
             details = PostDetails(description="")
+        if (
+            job.platform is Platform.INSTAGRAM
+            and ctx.resolved_post_id not in self._instagram_details
+            and ctx.resolved_post_id not in self._instagram_details_inflight
+        ):
+            self._remember_instagram_details(ctx.resolved_post_id, details, _INSTAGRAM_DETAILS_TTL_SECONDS)
         await self.db.put_media_cache(
             CachedPost(
                 platform=job.platform,

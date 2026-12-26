@@ -1198,16 +1198,14 @@ def _parse_instagram_video_formats(
 def instagram_post_details(media: dict[str, Any]) -> PostDetails:
     caption = media.get("caption")
     desc_raw = caption.get("text") if isinstance(caption, dict) else caption
-    likes = (
-        None if media.get("like_and_view_counts_disabled") is True else parse_engagement_count(media.get("like_count"))
-    )
+    counts_hidden = media.get("like_and_view_counts_disabled") is True
     views_raw = media.get("view_count") if media.get("view_count") is not None else media.get("play_count")
     return PostDetails(
         description=clean_post_description(desc_raw),
-        likes=likes,
+        likes=None if counts_hidden else parse_engagement_count(media.get("like_count")),
         comments=parse_engagement_count(media.get("comment_count")),
         shares=parse_engagement_count(media.get("share_count")),
-        views=parse_engagement_count(views_raw),
+        views=None if counts_hidden else parse_engagement_count(views_raw),
     )
 
 

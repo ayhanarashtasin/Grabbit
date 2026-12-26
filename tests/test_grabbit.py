@@ -671,6 +671,7 @@ def test_fast_tiktok_and_instagram_parsers() -> None:
                         "caption": {"text": "Hello from IG"},
                         "like_count": 432,
                         "comment_count": 19,
+                        "play_count": 1200,
                         "carousel_media_count": 2,
                         "carousel_media": [
                             {
@@ -706,8 +707,14 @@ def test_fast_tiktok_and_instagram_parsers() -> None:
     ig = parse_instagram_html(html, "CAbc12345")
     assert ig is not None and ig.count_verified is True and ig.expected_count == 2
     assert [i.kind for i in ig.items] == [ItemKind.PHOTO, ItemKind.VIDEO]
-    assert ig.stats is not None and ig.stats.description == "Hello from IG" and ig.stats.likes == 432
+    assert ig.stats == PostDetails(description="Hello from IG", likes=432, comments=19, views=1200)
     assert any(f.has_video for f in ig.items[1].formats) and any(f.has_audio for f in ig.items[1].formats)
+
+    polaris_doc["require"][0]["xig_polaris_media"]["if_not_gated_logged_out"]["like_and_view_counts_disabled"] = True
+    html = f'<html><script type="application/json" data-sjs>{json.dumps(polaris_doc)}</script></html>'
+    hidden = parse_instagram_html(html, "CAbc12345")
+    assert hidden is not None
+    assert hidden.stats == PostDetails(description="Hello from IG", comments=19)
 
 
 def _mp4_head(width: int, height: int, fourcc: bytes = b"avc1", *, sideways: bool = False, audio_first: bool = False):
@@ -1128,7 +1135,11 @@ async def test_job_queue_fair_scheduling_and_batch_cancel() -> None:
 
 
 # ------------------------------------------------------------------ 6. End-to-End Pipelines (Video + Cache, /audio, X Caption)
-async def test_end_to_end_video_details_cache_audio_and_x_caption(tmp_path: Path) -> None:
+async def test_end_to_end_video_details_cache_audio_and_x_caption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_000.0
+    monkeypatch.setattr("app.core.worker.time", SimpleNamespace(monotonic=lambda: now))
     db = MemoryDatabase()
     settings = Settings(
         _env_file=None,
@@ -1196,24 +1207,50 @@ async def test_end_to_end_video_details_cache_audio_and_x_caption(tmp_path: Path
     assert entity_types == {"expandable_blockquote"}
     assert db.users[42]["downloads"] == 1
 
-    # 2nd run hits Telegram file_id cache and preserves cached post_details!
-    j2 = db.new_job_record(
-        job_id="2" * 32,
-        owner_id=42,
-        chat_id=42,
-        origin_message_id=101,
-        original_url=v_ig.original_url,
-        platform=v_ig.platform,
-        delivery_mode=DeliveryMode.MEDIA,
-        ttl_hours=24,
-    )
-    assert await db.reserve_job(j2, max_active_per_user=None) is ReserveOutcome.ACCEPTED
-    await runner.run(JobHandle(job=j2, request=_req(j2.id, v_ig, 101), validated=v_ig))
-    done2 = await db.get_job(j2.id)
-    assert done2 is not None and done2.state is JobState.COMPLETED
-    assert extractor.calls == 1  # served from cache!
-    assert isinstance(bot.sent_videos[1]["video"], str)
-    assert "Check this out" in (bot.sent_videos[1]["caption"] or "")
+    async def resend(msg_id: int, view: PostView = PostView.DETAIL) -> dict[str, Any]:
+        job = db.new_job_record(
+            job_id=f"{msg_id:032x}",
+            owner_id=42,
+            chat_id=42,
+            origin_message_id=msg_id,
+            original_url=v_ig.original_url,
+            platform=v_ig.platform,
+            delivery_mode=DeliveryMode.MEDIA,
+            ttl_hours=24,
+            post_view=view,
+        )
+        assert await db.reserve_job(job, max_active_per_user=None) is ReserveOutcome.ACCEPTED
+        await runner.run(JobHandle(job=job, request=_req(job.id, v_ig, msg_id), validated=v_ig))
+        done = await db.get_job(job.id)
+        assert done is not None and done.state is JobState.COMPLETED
+        sent = bot.sent_videos[-1]
+        assert isinstance(sent["video"], str)
+        return sent
+
+    recent = await resend(101)
+    assert extractor.calls == 1
+    assert "💬 5" in recent["caption"] and "Check this out" in recent["caption"]
+
+    # The stats expire before the Telegram file ID. Simple view skips the refresh.
+    now += 61
+    extractor.post_details = PostDetails(comments=704, description="Check this out")
+    simple = await resend(200, PostView.SIMPLE)
+    assert simple["caption"] == v_ig.original_url
+    assert extractor.calls == 1
+    updated = await resend(201)
+    assert extractor.calls == 2
+    assert updated["video"] == recent["video"]
+    assert updated["caption"].splitlines()[0] == "💬 704"
+
+    # On a temporary Instagram failure, keep delivering with the last successful stats.
+    now += 61
+    with monkeypatch.context() as refresh:
+        discover = AsyncMock(side_effect=BotError(ErrorCode.RATE_LIMITED))
+        refresh.setattr(extractor, "discover", discover)
+        unavailable = await resend(202)
+        assert unavailable["caption"] == updated["caption"]
+        assert (await resend(203))["caption"] == updated["caption"]
+        discover.assert_awaited_once()
 
     # B) /audio job delivers MP3 via send_audio.
     j_aud = db.new_job_record(
@@ -1527,6 +1564,14 @@ async def test_scale_hardening_queue_caps_single_flight_cooldown_dns_and_fast_ap
     states = await asyncio.gather(*(_run_viral(u) for u in range(1, 21)))
     assert all(st is JobState.COMPLETED for st in states)
     assert ex_sf.calls == 1  # Single-flight + sentinel prevented ALL 19 duplicate extractions & discover() calls!
+
+    # A cold stats cache (e.g. after restart) triggers one Instagram lookup across concurrent file ID hits.
+    runner_sf._instagram_details.clear()
+    ex_sf.post_details = PostDetails(comments=704, description="")
+    states = await asyncio.gather(*(_run_viral(u) for u in range(21, 41)))
+    assert all(st is JobState.COMPLETED for st in states)
+    assert ex_sf.calls == 2
+    assert all(isinstance(v["video"], str) and v["caption"].startswith("💬 704\n") for v in bot_sf.sent_videos[20:])
 
     # 4. Smart TikTok cooldown: 1 solitary 429 does NOT trip global blackout.
     err_429 = BotError(ErrorCode.RATE_LIMITED, "429", reason="http_429", retry_after=60.0)
